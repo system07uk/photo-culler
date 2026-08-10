@@ -1,0 +1,17 @@
+# 빌드 산출물
+dist/
+build/
+*.spec
+
+# 생성 파일 (make_manual.py가 빌드 때 재생성)
+사용자_메뉴얼.html
+
+# Python
+__pycache__/
+*.pyc
+
+# 편집기/도구
+.vscode/
+.claude/
+
+# 스크린샷 폴더는 유지하되 이미지 원본 작업파일은 제외하지 않음
