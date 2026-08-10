@@ -2,13 +2,16 @@
 chcp 65001 >nul
 REM ============================================================
 REM  Photo Culler - 단일 EXE 빌드 스크립트 (PyInstaller --onefile)
-REM  외부 venv 가상환경을 사용합니다: C:\PY_venvs\RAW_JPG\venv
 REM  사용법: 이 build.bat 파일을 더블클릭하면 됩니다.
+REM
+REM  ※ VENV_PY 경로는 제작자 PC 기준입니다. 자기 환경의 venv 경로로
+REM     수정하거나, venv가 없으면 시스템 PATH의 python을 자동 사용합니다.
+REM     필요 패키지: pip install -r requirements.txt pyinstaller markdown
 REM ============================================================
 setlocal
 cd /d "%~dp0"
 
-set "PY=C:\PY_venvs\RAW_JPG\venv\Scripts\python.exe"
+set "VENV_PY=C:\PY_venvs\RAW_JPG\venv\Scripts\python.exe"
 set "APPNAME=PhotoCuller"
 set "SCRIPT=photo_culler.py"
 REM 빌드 작업 폴더는 OneDrive 밖 로컬 경로 사용 (동기화 잠금으로 인한 삭제 실패 방지)
@@ -18,11 +21,16 @@ echo.
 echo ====== Photo Culler EXE 빌드 시작 ======
 echo.
 
-REM --- venv 확인 ---
+REM --- 파이썬 선택: venv가 있으면 venv, 없으면 시스템 python ---
+set "PY=%VENV_PY%"
 if not exist "%PY%" (
-    echo [오류] 가상환경을 찾을 수 없습니다:
-    echo        %PY%
-    echo        먼저 venv를 만들고 패키지를 설치하세요.
+    echo [정보] venv가 없어 시스템 python을 사용합니다.
+    set "PY=python"
+)
+"%PY%" --version >nul 2>&1
+if errorlevel 1 (
+    echo [오류] Python을 찾을 수 없습니다.
+    echo        Python을 설치하거나 VENV_PY 경로를 수정하세요.
     goto :END
 )
 
