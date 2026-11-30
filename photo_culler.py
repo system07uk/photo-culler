@@ -21,7 +21,7 @@ import struct
 import subprocess
 import traceback
 from io import BytesIO
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from collections import defaultdict
 
 APP_VERSION = "1.1.0"
@@ -327,7 +327,9 @@ def _mp4_creation_date(path):
         dt = datetime(1904, 1, 1) + timedelta(seconds=ct)
         if dt.year < 1990 or dt.year > 2100:   # 이상값 방어
             return None
-        return dt
+        # mvhd 생성시각은 UTC — PC의 현지 시각으로 바꿔야 날짜 폴더가 맞는다
+        # (그대로 쓰면 한국 기준 00~09시에 찍은 영상이 전날 폴더로 간다)
+        return dt.replace(tzinfo=timezone.utc).astimezone().replace(tzinfo=None)
     except Exception:
         return None
 
@@ -595,13 +597,22 @@ def load_thumb_bytes(path, target=THUMB_PX):
 def find_marker_folders(root, marker=MARKER_FOLDER, progress=None, should_stop=None):
     """이름이 marker(기본 'D')인 하위 폴더들을 찾는다."""
     found = []
+    want = marker.lower()
+    visited = 0
     for dirpath, dirnames, filenames in os.walk(root):
         if should_stop and should_stop():
             return found
+        keep = []
         for d in dirnames:
-            if d.lower() == marker.lower():
+            if d.lower() == want:
                 found.append(os.path.join(dirpath, d))
-        if progress:
+            else:
+                keep.append(d)
+        # 찾은 폴더 안쪽은 더 내려가지 않는다 — 통째로 지울 폴더이므로
+        # 그 안의 같은 이름 폴더(D\\D)를 따로 세면 용량이 중복되고 삭제도 실패한다
+        dirnames[:] = keep
+        visited += 1
+        if progress and visited % 50 == 0:
             progress(f"'{marker}' 폴더 검색 중…  {len(found)}개 발견")
     found.sort(key=str.lower)
     return found
@@ -1007,10 +1018,36 @@ def list_files(folder):
     return out
 
 
+class WorkerSlotsMixin:
+    """탭 공통: 백그라운드 워커 신호를 받을 때 '지난 워커'의 신호를 걸러낸다.
+
+    신호는 대기열을 거쳐 늦게 도착하므로, 취소했거나 새 작업으로 바뀐 뒤에도
+    예전 워커의 신호가 들어올 수 있다 (상태줄이 '취소됨'에서 다시 '검색 중'으로
+    바뀌거나, 엉뚱한 칸에 썸네일이 들어가는 원인).
+    """
+
+    def _on_worker_msg(self, msg):
+        wk = self.sender()
+        if not getattr(self, "_busy", False) or getattr(wk, "_stop", False):
+            return
+        self.lbl_status.setText(msg)
+
+    def _is_current_thumb_signal(self):
+        return self.sender() is self.worker
+
+    def _stop_thumbs(self):
+        """썸네일 로딩을 멈춘다 — 읽는 중인 파일은 이동/삭제가 실패하므로
+        파일을 건드리는 작업 전에 반드시 호출."""
+        if self.worker:
+            self.worker.stop()
+            self.worker.wait()
+        self.bar.hide()
+
+
 # ============================================================================
 #  탭 1 : 중복 컬링
 # ============================================================================
-class CullTab(QWidget):
+class CullTab(WorkerSlotsMixin, QWidget):
     def __init__(self):
         super().__init__()
         self.folder = ""
@@ -1087,9 +1124,27 @@ class CullTab(QWidget):
                 self.on_folder_changed(d, self)
 
     def set_folder(self, path):
-        """폴더 경로만 갱신 (다른 탭에서 선택 시 동기화용)."""
+        """폴더 경로 갱신 (다른 탭에서 선택 시 동기화용).
+
+        다른 폴더로 바뀌면 지난 스캔 결과는 비운다 (작업 중이 아닐 때만).
+        """
+        changed = (os.path.normcase(os.path.abspath(path))
+                   != os.path.normcase(os.path.abspath(self.folder or ".")))
         self.folder = path
         self.lbl_path.setText(path)
+        if changed and not getattr(self, "_busy", False) and self.thumb_widgets:
+            self._clear_results()
+            self.lbl_status.setText("")
+
+    def _clear_results(self):
+        self._stop_thumbs()
+        while self.vbox.count() > 1:   # 마지막 stretch 제외
+            item = self.vbox.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+        self.thumb_widgets = []
 
     def _set_busy(self, busy):
         """스캔 중에는 스캔 버튼이 '취소' 버튼으로 바뀐다."""
@@ -1125,23 +1180,14 @@ class CullTab(QWidget):
         if self.scan_worker:
             self.scan_worker.stop()
             self.scan_worker.wait()
-        if self.worker:
-            self.worker.stop()
-            self.worker.wait()
-
-        # 기존 구역 모두 제거 (마지막 stretch 제외)
-        while self.vbox.count() > 1:
-            item = self.vbox.takeAt(0)
-            w = item.widget()
-            if w is not None:
-                w.setParent(None)
-                w.deleteLater()
-        self.thumb_widgets = []
+        self._clear_results()   # 썸네일 로딩 중지 + 기존 구역 제거
 
         # 무거운 폴더 순회는 백그라운드에서 (UI 멈춤 방지)
         self._set_busy(True)
         self.lbl_status.setText("스캔 준비 중…")
         folder = self.folder
+        self._scan_root = folder   # 스캔 도중 폴더가 바뀌어도 표시는 이 기준
+        self._status_suffix = ""
         recursive = self.chk_recursive.isChecked()
 
         def work(progress, should_stop, fraction):
@@ -1149,7 +1195,7 @@ class CullTab(QWidget):
             return cull_candidates(groups)
 
         self.scan_worker = ScanWorker(work)
-        self.scan_worker.progress.connect(self.lbl_status.setText)
+        self.scan_worker.progress.connect(self._on_worker_msg)
         self.scan_worker.fraction.connect(self._on_fraction)
         self.scan_worker.done.connect(self._on_scan_done)
         self.scan_worker.failed.connect(self._on_scan_failed)
@@ -1190,7 +1236,7 @@ class CullTab(QWidget):
         for folder in sorted(by_folder, key=str.lower):
             paths = sorted(by_folder[folder], key=str.lower)
             try:
-                rel = os.path.relpath(folder, self.folder)
+                rel = os.path.relpath(folder, self._scan_root)
             except ValueError:
                 rel = folder
             if rel == ".":
@@ -1220,16 +1266,22 @@ class CullTab(QWidget):
         self.worker.start()
 
     def on_thumb(self, idx, data):
+        if not self._is_current_thumb_signal():
+            return
         if 0 <= idx < len(self.thumb_widgets):
             pm = QPixmap()
             pm.loadFromData(data)
             self.thumb_widgets[idx].set_pixmap(pm)
 
     def on_thumb_failed(self, idx, msg):
+        if not self._is_current_thumb_signal():
+            return
         if 0 <= idx < len(self.thumb_widgets):
             self.thumb_widgets[idx].set_error(msg)
 
     def on_progress(self, done, total):
+        if not self._is_current_thumb_signal():
+            return
         if done >= total:
             self.bar.hide()
             self.lbl_status.setText(
@@ -1266,6 +1318,7 @@ class CullTab(QWidget):
             return
 
         # 휴지통 보내기는 파일당 시간이 걸리므로 백그라운드에서 (취소 가능)
+        self._stop_thumbs()
         self._set_busy(True)
 
         def work(progress, should_stop, fraction):
@@ -1285,7 +1338,7 @@ class CullTab(QWidget):
             return {"done": done, "failed": failed, "stopped": False}
 
         self.op_worker = OpWorker(work)
-        self.op_worker.progress.connect(self.lbl_status.setText)
+        self.op_worker.progress.connect(self._on_worker_msg)
         self.op_worker.fraction.connect(self._on_fraction)
         self.op_worker.done.connect(self._on_trash_done)
         self.op_worker.failed.connect(self._on_scan_failed)
@@ -1305,7 +1358,7 @@ class CullTab(QWidget):
 # ============================================================================
 #  탭 2 : 촬영일 정리
 # ============================================================================
-class DateTab(QWidget):
+class DateTab(WorkerSlotsMixin, QWidget):
     def __init__(self):
         super().__init__()
         self.folder = ""
@@ -1313,7 +1366,8 @@ class DateTab(QWidget):
         self.scan_worker = None
         self.op_worker = None   # 이동/되돌리기 작업 (백그라운드)
         self.on_folder_changed = None   # 탭 간 폴더 동기화 콜백
-        self.plan = []          # [(src_path, target_folder, datetime)]
+        self.plan = []          # [(src_path, target_folder, datetime, reliable)]
+        self.plan_root = ""     # plan을 분석한 폴더 — 이동은 항상 이 폴더 기준
         self.previews = []      # 모든 DatedThumb
         self.sort_mode = "name"  # "name" | "date"
         self.undo_stack = []    # [(root, [(src, dst), ...])] — 이동 기록 (실행 취소용)
@@ -1415,9 +1469,19 @@ class DateTab(QWidget):
                 self.on_folder_changed(d, self)
 
     def set_folder(self, path):
-        """폴더 경로만 갱신 (다른 탭에서 선택 시 동기화용)."""
+        """폴더 경로 갱신 (다른 탭에서 선택 시 동기화용).
+
+        다른 폴더로 바뀌면 지난 분석 결과는 비운다 — 남겨 두면 예전 폴더의
+        파일이 새 폴더 아래로 이동될 수 있다.
+        """
         self.folder = path
         self.lbl_path.setText(path)
+        if (self.plan and not getattr(self, "_busy", False)
+                and os.path.normcase(os.path.abspath(path))
+                != os.path.normcase(os.path.abspath(self.plan_root))):
+            self.plan = []
+            self.render_plan()
+            self.lbl_status.setText("폴더가 바뀌었습니다. 다시 분석하세요.")
 
     def _refresh_sort_buttons(self):
         for btn, mode in ((self.btn_sort_name, "name"), (self.btn_sort_date, "date")):
@@ -1513,15 +1577,19 @@ class DateTab(QWidget):
             for i, full in enumerate(files, 1):
                 if should_stop():
                     return None
-                dt, reliable = capture_date_ex(full)
-                plan.append((full, date_folder_name(dt, fmt), dt, reliable))
+                try:
+                    dt, reliable = capture_date_ex(full)
+                except (OSError, ValueError, OverflowError):
+                    dt = None   # 분석 도중 사라졌거나 날짜를 읽을 수 없는 파일
+                if dt is not None:
+                    plan.append((full, date_folder_name(dt, fmt), dt, reliable))
                 if i % 25 == 0 or i == total:
                     progress(f"촬영일 분석 중…  {i}/{total}")
                     fraction(i, total)
-            return plan
+            return folder, plan
 
         self.scan_worker = ScanWorker(work)
-        self.scan_worker.progress.connect(self.lbl_status.setText)
+        self.scan_worker.progress.connect(self._on_worker_msg)
         self.scan_worker.fraction.connect(self._on_fraction)
         self.scan_worker.done.connect(self._on_analyze_done)
         self.scan_worker.failed.connect(self._on_analyze_failed)
@@ -1531,8 +1599,10 @@ class DateTab(QWidget):
         self._set_busy(False)
         self.lbl_status.setText(f"분석 오류: {msg}")
 
-    def _on_analyze_done(self, plan):
+    def _on_analyze_done(self, result):
         self._set_busy(False)
+        root, plan = result or (self.folder, [])
+        self.plan_root = root
         self.plan = plan or []
         self.render_plan()
 
@@ -1611,16 +1681,22 @@ class DateTab(QWidget):
             self.worker.start()
 
     def on_thumb(self, idx, data):
+        if not self._is_current_thumb_signal():
+            return
         if 0 <= idx < len(self.previews):
             pm = QPixmap()
             pm.loadFromData(data)
             self.previews[idx].set_pixmap(pm)
 
     def on_thumb_failed(self, idx, msg):
+        if not self._is_current_thumb_signal():
+            return
         if 0 <= idx < len(self.previews):
             self.previews[idx].set_error(msg)
 
     def on_thumb_progress(self, done, total):
+        if not self._is_current_thumb_signal():
+            return
         if done >= total:
             self.bar.hide()
         else:
@@ -1679,13 +1755,18 @@ class DateTab(QWidget):
         policy = None
         planned = set()   # 이번 이동에서 이미 배정된 목적지 (대소문자 무시)
         for src, folder, dt, reliable in self.plan:
-            dst_dir = os.path.join(self.folder, *folder.split("/"))
+            dst_dir = os.path.join(self.plan_root, *folder.split("/"))
             dst = os.path.join(dst_dir, os.path.basename(src))
-            if os.path.abspath(src) == os.path.abspath(dst):
-                continue
             key = os.path.normcase(os.path.abspath(dst))
+            if os.path.normcase(os.path.abspath(src)) == key:
+                continue
             action = "move"
-            if os.path.exists(dst) or key in planned:
+            if key in planned:
+                # 이번에 함께 옮기는 다른 파일과 이름이 겹침 (서로 다른 폴더의
+                # 같은 이름 파일) — 둘 다 원본이므로 묻지 않고 번호를 붙여 보존.
+                # '덮어쓰기'를 적용하면 방금 옮긴 파일이 휴지통으로 가 버린다.
+                action = "rename"
+            elif os.path.exists(dst):
                 act = policy
                 if act is None:
                     act, apply_all = self._ask_conflict(src, dst)
@@ -1706,7 +1787,9 @@ class DateTab(QWidget):
             QMessageBox.information(self, "안내", "먼저 분석을 실행하세요.")
             return
         r = QMessageBox.question(
-            self, "확인", f"{len(self.plan)}개 파일을 촬영일 폴더로 이동합니다.\n계속할까요?",
+            self, "확인",
+            f"{len(self.plan)}개 파일을 촬영일 폴더로 이동합니다.\n"
+            f"위치: {self.plan_root}\n계속할까요?",
             QMessageBox.Yes | QMessageBox.No)
         if r != QMessageBox.Yes:
             return
@@ -1718,7 +1801,9 @@ class DateTab(QWidget):
             return
 
         # 실제 이동은 백그라운드에서 (창 멈춤 방지, 취소 가능)
+        self._stop_thumbs()
         self._set_busy(True)
+        root = self.plan_root
 
         def work(progress, should_stop, fraction):
             moved = skipped = 0
@@ -1733,12 +1818,12 @@ class DateTab(QWidget):
                     if action == "skip":
                         skipped += 1
                     else:
-                        if action == "overwrite" and os.path.exists(dst):
-                            # 기존 파일은 휴지통으로 (실수해도 복구 가능)
-                            if send2trash is not None:
-                                send2trash(os.path.abspath(dst))
-                            else:
-                                os.remove(dst)
+                        if (action == "overwrite" and os.path.exists(dst)
+                                and send2trash is not None):
+                            # 기존 파일은 휴지통으로 (실수해도 복구 가능).
+                            # send2trash가 없으면 영구 삭제하지 않고
+                            # 아래에서 번호를 붙여 둘 다 보존한다.
+                            send2trash(os.path.abspath(dst))
                         os.makedirs(os.path.dirname(dst), exist_ok=True)
                         d = dst
                         if os.path.exists(d):   # rename 또는 예상 밖 충돌
@@ -1752,10 +1837,10 @@ class DateTab(QWidget):
                     progress(f"이동 중…  {i}/{total}")
                     fraction(i, total)
             return {"moved": moved, "skipped": skipped, "failed": failed,
-                    "moves": moves, "stopped": stopped}
+                    "moves": moves, "stopped": stopped, "root": root}
 
         self.op_worker = OpWorker(work)
-        self.op_worker.progress.connect(self.lbl_status.setText)
+        self.op_worker.progress.connect(self._on_worker_msg)
         self.op_worker.fraction.connect(self._on_fraction)
         self.op_worker.done.connect(self._on_move_done)
         self.op_worker.failed.connect(self._on_analyze_failed)
@@ -1764,11 +1849,13 @@ class DateTab(QWidget):
     def _on_move_done(self, res):
         self._set_busy(False)
         moves = res["moves"]
+        root = res["root"]
         if moves:
-            self.undo_stack.append((self.folder, moves))
+            self.undo_stack.append((root, moves))
+            self.btn_undo.setEnabled(True)
         # 형식을 바꿔 재정리한 경우 등, 비게 된 '옛 날짜 폴더'를 정리
         cleaned = remove_empty_date_dirs(
-            {os.path.dirname(s) for s, _d in moves}, self.folder)
+            {os.path.dirname(s) for s, _d in moves}, root)
         self.analyze()
         if res["stopped"]:
             msg = f"중단됨 — {res['moved']}개만 이동했습니다."
@@ -1797,6 +1884,7 @@ class DateTab(QWidget):
             QMessageBox.Yes | QMessageBox.No)
         if r != QMessageBox.Yes:
             return
+        self._stop_thumbs()
         self._set_busy(True)
         rev = list(reversed(moves))
 
@@ -1833,7 +1921,7 @@ class DateTab(QWidget):
                     "dirs": made_dirs, "root": root}
 
         self.op_worker = OpWorker(work)
-        self.op_worker.progress.connect(self.lbl_status.setText)
+        self.op_worker.progress.connect(self._on_worker_msg)
         self.op_worker.fraction.connect(self._on_fraction)
         self.op_worker.done.connect(self._on_undo_done)
         self.op_worker.failed.connect(self._on_analyze_failed)
@@ -1860,7 +1948,7 @@ class DateTab(QWidget):
 # ============================================================================
 #  탭 3 : 폴더 통째 삭제 (D 폴더)
 # ============================================================================
-class FolderDeleteTab(QWidget):
+class FolderDeleteTab(WorkerSlotsMixin, QWidget):
     def __init__(self):
         super().__init__()
         self.root = ""
@@ -1952,9 +2040,29 @@ class FolderDeleteTab(QWidget):
                 self.on_folder_changed(d, self)
 
     def set_folder(self, path):
-        """폴더 경로만 갱신 (다른 탭에서 선택 시 동기화용)."""
+        """폴더 경로 갱신 (다른 탭에서 선택 시 동기화용).
+
+        다른 폴더로 바뀌면 지난 스캔 결과는 비운다 (작업 중이 아닐 때만).
+        """
+        changed = (os.path.normcase(os.path.abspath(path))
+                   != os.path.normcase(os.path.abspath(self.root or ".")))
         self.root = path
         self.lbl_path.setText(path)
+        if changed and not getattr(self, "_busy", False) and self.folder_checks:
+            self._clear_results()
+            self.lbl_status.setText("")
+
+    def _clear_results(self):
+        self._stop_thumbs()
+        while self.vbox.count() > 1:   # 마지막 stretch 제외
+            item = self.vbox.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+        self.folder_checks = []
+        self.previews = []
+        self._grand = (0, 0, 0)
 
     def _set_busy(self, busy):
         """스캔 중에는 스캔 버튼이 '취소' 버튼으로 바뀐다."""
@@ -2004,24 +2112,13 @@ class FolderDeleteTab(QWidget):
         if self.scan_worker:
             self.scan_worker.stop()
             self.scan_worker.wait()
-        if self.worker:
-            self.worker.stop()
-            self.worker.wait()
-
-        while self.vbox.count() > 1:
-            item = self.vbox.takeAt(0)
-            w = item.widget()
-            if w is not None:
-                w.setParent(None)
-                w.deleteLater()
-        self.folder_checks = []
-        self.previews = []
-        self._grand = (0, 0, 0)
+        self._clear_results()   # 썸네일 로딩 중지 + 기존 구역 제거
 
         # 폴더 검색 + 용량 집계는 백그라운드에서 (UI 멈춤 방지)
         self._set_busy(True)
         self.lbl_status.setText("스캔 준비 중…")
         root = self.root
+        self._scan_root = root   # 스캔 도중 폴더가 바뀌어도 표시는 이 기준
         self._last_marker = marker
 
         def work(progress, should_stop, fraction):
@@ -2038,7 +2135,7 @@ class FolderDeleteTab(QWidget):
             return result
 
         self.scan_worker = ScanWorker(work)
-        self.scan_worker.progress.connect(self.lbl_status.setText)
+        self.scan_worker.progress.connect(self._on_worker_msg)
         self.scan_worker.fraction.connect(self._on_fraction)
         self.scan_worker.done.connect(self._on_scan_done)
         self.scan_worker.failed.connect(self._on_scan_failed)
@@ -2063,7 +2160,7 @@ class FolderDeleteTab(QWidget):
             total_files += cnt
             total_size += size
             try:
-                rel = os.path.relpath(fpath, self.root)
+                rel = os.path.relpath(fpath, self._scan_root)
             except ValueError:
                 rel = fpath
             if rel == ".":
@@ -2110,16 +2207,22 @@ class FolderDeleteTab(QWidget):
             self.worker.start()
 
     def on_thumb(self, idx, data):
+        if not self._is_current_thumb_signal():
+            return
         if 0 <= idx < len(self.previews):
             pm = QPixmap()
             pm.loadFromData(data)
             self.previews[idx].set_pixmap(pm)
 
     def on_thumb_failed(self, idx, msg):
+        if not self._is_current_thumb_signal():
+            return
         if 0 <= idx < len(self.previews):
             self.previews[idx].set_error(msg)
 
     def on_thumb_progress(self, done, total):
+        if not self._is_current_thumb_signal():
+            return
         if done >= total:
             self.bar.hide()
         else:
@@ -2164,6 +2267,7 @@ class FolderDeleteTab(QWidget):
             return
 
         # 폴더가 크면 오래 걸리므로 백그라운드에서 (취소 가능)
+        self._stop_thumbs()
         self._set_busy(True)
 
         def work(progress, should_stop, fraction):
@@ -2182,7 +2286,7 @@ class FolderDeleteTab(QWidget):
             return {"done": done, "failed": failed, "stopped": False}
 
         self.op_worker = OpWorker(work)
-        self.op_worker.progress.connect(self.lbl_status.setText)
+        self.op_worker.progress.connect(self._on_worker_msg)
         self.op_worker.fraction.connect(self._on_fraction)
         self.op_worker.done.connect(self._on_trash_done)
         self.op_worker.failed.connect(self._on_scan_failed)
@@ -2210,11 +2314,24 @@ class FolderDeleteTab(QWidget):
         if not out:
             return
         try:
-            with open(out, "w", encoding="cp949") as f:
-                f.write("@echo off\nchcp 949 > nul\n")
-                for p in paths:
-                    f.write(f'rd /s /q "{os.path.abspath(p)}"\n')
-                f.write("echo 완료\npause\n")
+            lines = ["@echo off", "chcp 949 > nul"]
+            for p in paths:
+                # 배치 파일에서 %는 변수 표시 — %%로 써야 경로 그대로 전달된다
+                # (안 그러면 %TEMP% 같은 이름이 다른 경로로 바뀌어 삭제될 수 있음)
+                safe = os.path.abspath(p).replace("%", "%%")
+                lines.append(f'rd /s /q "{safe}"')
+            lines += ["echo 완료", "pause", ""]
+            try:
+                data = "\r\n".join(lines).encode("cp949")
+            except UnicodeEncodeError:
+                QMessageBox.warning(
+                    self, "안내",
+                    "경로에 배치 파일(.bat)로 표현할 수 없는 문자가 있어 "
+                    "저장하지 않았습니다.\n"
+                    "[선택 폴더 휴지통으로]를 사용하세요.")
+                return
+            with open(out, "wb") as f:
+                f.write(data)
             QMessageBox.information(
                 self, "완료", f"저장했습니다.\n{out}\n\n파일을 확인하신 뒤 직접 실행하세요.")
         except Exception as e:
@@ -2366,7 +2483,10 @@ class MainWindow(QMainWindow):
                 wk = getattr(tab, attr, None)
                 if wk is not None and wk.isRunning():
                     wk.stop()
-                    wk.wait(2000)
+                    if attr == "op_worker":
+                        wk.wait()       # 옮기던 파일 하나는 끝까지 마무리
+                    else:
+                        wk.wait(5000)
         super().closeEvent(e)
 
 
