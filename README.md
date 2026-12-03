@@ -1,14 +1,108 @@
 # Photo Culler
 
+**English** · [한국어](#한국어)
+
+A Windows desktop tool for tidying up photos from digital cameras and phones. It handles three chores that come back after every shoot, in one window: removing the JPGs left over from RAW+JPG shooting, sorting files into folders by capture date, and deleting folders of rejects in one go.
+
+![Duplicate culling tab](docs/screenshots/cull.png)
+
+## What it does
+
+- **Duplicate culling (RAW + JPG).** Finds JPG/HEIC files that have a RAW file of the same name next to them, shows them as thumbnails, and sends the ones you tick to the Recycle Bin. **RAW files are never offered for deletion.**
+- **Delete whole folders.** Collect your rejects in folders with a fixed name (`D` by default, changeable). The program finds every such folder, shows what is inside and how much space it takes, and sends the folders you tick to the Recycle Bin.
+- **Sort by capture date.** Moves photos and videos into date folders, using the EXIF capture date (for videos, the creation time stored in the file).
+  - Folder name formats: `YY_MMDD`, `YYYY-MM-DD`, `YYYY/MM`, `YYYY/MM/DD`
+  - **Undo**: one button moves everything back
+  - If a file of the same name already exists: overwrite, rename, or skip
+  - Files without a capture date are marked, and the modified date is used instead
+
+| Delete whole folders | Sort by capture date |
+|---|---|
+| ![Folder delete tab](docs/screenshots/folders.png) | ![Capture date tab](docs/screenshots/date.png) |
+
+The screenshots use made-up sample images.
+
+### Safety
+
+- Deletion goes to the **Recycle Bin**. The one exception is the optional `.bat` export in the folder tab, which writes `rd` commands that delete permanently when you run them.
+- Scanning, moving and deleting run in the background with a progress bar, and can be **cancelled**.
+- Online-only cloud files (OneDrive and the like) are detected.
+- Errors are logged to `%APPDATA%\PhotoCuller\error.log`.
+
+### Supported formats
+
+- **RAW**: Canon (CR2/CR3), Nikon (NEF), Sony (ARW), Fujifilm (RAF), DNG and more, over 25 in all
+- **Images**: JPG, HEIC/HEIF, PNG, TIFF, WEBP and others
+- **Video**: MP4, MOV, AVCHD (MTS), AVI and others
+
+## Download
+
+Get `PhotoCuller.exe` from the [Releases](../../releases) page and run it. No installation is needed.
+
+- Requires **Windows**.
+- The exe is not code-signed, so Windows SmartScreen may warn on first run ("More info" → "Run anyway").
+- **The user interface, messages and manual are in Korean.** There is no English UI yet.
+- It is a personal tool. Try it on a copy of your photos first.
+
+To run from source:
+
+```bash
+pip install PySide6 rawpy pillow pillow-heif send2trash exifread imageio-ffmpeg
+python photo_culler.py
+```
+
+To build the exe yourself (creates `dist\PhotoCuller.exe`):
+
+```bash
+pip install pyinstaller markdown
+build.bat
+```
+
+## Changes
+
+### v1.1.1 (2026-11-30)
+
+A bug-fix release that makes moving and deleting files safer. If you use v1.1.0, please update.
+
+- Sort by capture date: after an analysis, changing the folder in another tab could move the old folder's files under the new one. Files are now always moved within the folder that was analysed.
+- Sort by capture date: when files of the same name from different subfolders were moved together, choosing "overwrite" sent the file that had just been moved to the Recycle Bin. Both are now kept, with a number added.
+- `.bat` export: a `%` in a path could turn into a different path inside the batch file.
+- Video capture date: MP4/MOV times were read as UTC without conversion, so clips shot between midnight and morning went into the previous day's folder. They are now converted to the PC's local time.
+- Several smaller fixes: files failing as "in use" while thumbnails were loading, nested reject folders (`D\D`) counted twice, the status line changing after a cancel, one vanished file ending the whole analysis, and closing the window without waiting for a move in progress.
+
+The full list is in the [Korean section](#변경-내역) and on the Releases page.
+
+### v1.1.0 (2026-08-10)
+
+First public release.
+
+## Bugs and suggestions
+
+Please use [Issues](../../issues). If an error occurred, attaching `%APPDATA%\PhotoCuller\error.log` helps.
+
+## License
+
+[MIT License](LICENSE)
+
+| Library | License |
+|-----------|---------|
+| Qt / PySide6 | LGPLv3 |
+| Pillow | MIT-CMU |
+| rawpy / LibRaw | MIT / LGPL-2.1·CDDL-1.0 |
+| pillow-heif / libheif | BSD-3 / LGPLv3 |
+| send2trash | BSD-2 |
+| ExifRead | BSD-3 |
+| imageio-ffmpeg / FFmpeg | BSD-2 / LGPL-2.1+ |
+
+---
+
+# 한국어
+
 디지털 카메라 · 스마트폰 사진을 빠르게 정리하는 Windows 데스크톱 도구입니다.
 
 > RAW+JPG 동시 촬영 후 남는 JPG 정리, 촬영일별 폴더 분류, 버릴 사진 일괄 삭제 — 사진 정리의 반복 작업 세 가지를 한 창에서 처리합니다.
 
-## 스크린샷
-
-<!-- docs/screenshots/ 폴더에 스크린샷을 넣고 아래 주석을 해제하세요 -->
-<!-- ![중복 컬링](docs/screenshots/cull.png) -->
-<!-- ![촬영일 정리](docs/screenshots/date.png) -->
+![중복 컬링](docs/screenshots/cull.png)
 
 ## 주요 기능
 
@@ -18,6 +112,8 @@
 ### 📁 폴더 통째 삭제
 버릴 사진을 특정 이름의 폴더(기본 `D`, 변경 가능)에 모아두고, 그런 폴더들을 내부 미리보기·용량 확인 후 한 번에 휴지통으로 보냅니다.
 
+![폴더 통째 삭제](docs/screenshots/folders.png)
+
 ### 🗓 촬영일 정리
 EXIF 촬영일(동영상은 컨테이너 생성 시각) 기준으로 날짜 폴더에 자동 분류합니다.
 
@@ -26,8 +122,12 @@ EXIF 촬영일(동영상은 컨테이너 생성 시각) 기준으로 날짜 폴�
 - 같은 이름 충돌 시 덮어쓰기 / 이름 바꿔 이동 / 건너뛰기 선택
 - 촬영일이 없는 파일은 별도 표시 (수정일 기준임을 알려줌)
 
+![촬영일 정리](docs/screenshots/date.png)
+
+화면 그림의 사진은 예시로 만든 그림입니다.
+
 ### 안전 장치
-- 모든 삭제는 **휴지통**으로 — 영구 삭제 없음
+- 삭제는 **휴지통**으로 보냅니다. 폴더 통째 삭제 탭의 `.bat` 내보내기만 예외로, 실행하면 영구 삭제하는 `rd` 명령을 만듭니다.
 - 이동·삭제·스캔 모두 백그라운드 실행 + 진행률 바 + **취소 가능**
 - OneDrive 등 온라인 전용(클라우드) 파일 감지
 - 오류 자동 로깅 (`%APPDATA%\PhotoCuller\error.log`)
@@ -101,16 +201,4 @@ build.bat
 
 ## 라이선스
 
-[MIT License](LICENSE)
-
-### 사용한 오픈소스
-
-| 라이브러리 | 라이선스 |
-|-----------|---------|
-| Qt / PySide6 | LGPLv3 |
-| Pillow | MIT-CMU |
-| rawpy / LibRaw | MIT / LGPL-2.1·CDDL-1.0 |
-| pillow-heif / libheif | BSD-3 / LGPLv3 |
-| send2trash | BSD-2 |
-| ExifRead | BSD-3 |
-| imageio-ffmpeg / FFmpeg | BSD-2 / LGPL-2.1+ |
+[MIT License](LICENSE) — 사용한 오픈소스는 [위 표](#license)를 보세요.
