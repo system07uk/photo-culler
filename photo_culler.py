@@ -24,7 +24,7 @@ from io import BytesIO
 from datetime import datetime, timedelta, timezone
 from collections import defaultdict
 
-APP_VERSION = "1.1.1"
+APP_VERSION = "1.2.0"
 
 # 오류 로그 파일 (예기치 않은 오류를 기록 — 버그 신고에 활용)
 LOG_DIR = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"),
@@ -116,7 +116,8 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QScrollArea, QFrame, QLayout, QSizePolicy, QMenu,
 )
-from PySide6.QtCore import Qt, QThread, Signal, QSize, QRect, QPoint, QSettings
+from PySide6.QtCore import (Qt, QThread, Signal, QSize, QRect, QPoint, QSettings,
+                            QLocale)
 from PySide6.QtGui import QPixmap, QColor, QFont, QPalette, QIcon
 
 
@@ -127,6 +128,56 @@ def resource_path(name):
     """
     base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
     return os.path.join(base, name)
+
+
+# ============================================================================
+#  화면 언어 (한국어 / English)
+# ============================================================================
+LANGUAGES = [("ko", "한국어"), ("en", "English")]
+LANG = "ko"     # 현재 화면 언어. main()에서 load_language()로 정한다.
+
+
+def L(ko, en):
+    """현재 화면 언어에 맞는 문구를 고른다. 문구는 쓰는 자리에 두 언어를 나란히 적는다."""
+    return en if LANG == "en" else ko
+
+
+def load_language():
+    """저장된 언어. 없으면 Windows 표시 언어가 한국어일 때만 한국어, 그 밖에는 영어."""
+    try:
+        v = QSettings().value("language", "", str)
+    except Exception:
+        v = ""
+    if v in ("ko", "en"):
+        return v
+    try:
+        if QLocale.system().language() == QLocale.Language.Korean:
+            return "ko"
+    except Exception:
+        pass
+    return "en"
+
+
+def set_language(code, save=True):
+    global LANG
+    LANG = "en" if code == "en" else "ko"
+    if save:
+        try:
+            QSettings().setValue("language", LANG)
+        except Exception:
+            pass
+
+
+def manual_file():
+    """현재 언어의 메뉴얼 HTML 경로. 없으면 다른 언어 것, 그것도 없으면 None."""
+    names = ["User_Manual.html", "사용자_메뉴얼.html"]
+    if LANG != "en":
+        names.reverse()
+    for name in names:
+        p = resource_path(name)
+        if os.path.exists(p):
+            return p
+    return None
 
 
 def log_exception(exc_type, exc, tb):
@@ -151,11 +202,13 @@ def install_excepthook():
         path = log_exception(exc_type, exc, tb)
         traceback.print_exception(exc_type, exc, tb)  # 콘솔이 있으면 표시
         try:
-            msg = (f"예기치 않은 오류가 발생했습니다.\n\n"
-                   f"{exc_type.__name__}: {exc}\n")
+            msg = (L(f"예기치 않은 오류가 발생했습니다.\n\n"
+                   f"{exc_type.__name__}: {exc}\n",
+                f"An unexpected error occurred.\n\n{exc_type.__name__}: {exc}\n"))
             if path:
-                msg += f"\n자세한 내용이 기록되었습니다:\n{path}"
-            QMessageBox.critical(None, "오류", msg)
+                msg += L(f"\n자세한 내용이 기록되었습니다:\n{path}",
+                    f"\nDetails were written to:\n{path}")
+            QMessageBox.critical(None, L("오류", "Error"), msg)
         except Exception:
             pass
     sys.excepthook = hook
@@ -251,11 +304,12 @@ def scan_groups(root, recursive=True, progress=None, should_stop=None):
                 groups[key]["other"].append(full)
             seen += 1
             if progress and seen % 200 == 0:
-                progress(f"파일 검색 중…  {seen}개")
+                progress(L(f"파일 검색 중…  {seen}개", f"Searching files…  {seen}"))
         if not recursive:
             break
     if progress:
-        progress(f"파일 {seen}개 검색 완료 · 짝 분석 중…")
+        progress(L(f"파일 {seen}개 검색 완료 · 짝 분석 중…",
+            f"{seen} files found · matching pairs…"))
     return groups
 
 
@@ -536,7 +590,7 @@ def _video_thumb_cv2(path, target=THUMB_PX):
         return None
 
 
-CLOUD_ERR = "온라인 전용(클라우드) 파일"
+CLOUD_ERRS = ("온라인 전용(클라우드) 파일", "Online-only (cloud) file")
 
 
 def is_cloud_placeholder(path):
@@ -554,7 +608,7 @@ def is_cloud_placeholder(path):
 def load_thumb_bytes(path, target=THUMB_PX):
     """(jpeg_bytes, None) 또는 실패 시 (None, 오류문자열)을 반환."""
     if Image is None:
-        return None, "Pillow 미설치"
+        return None, L("Pillow 미설치", "Pillow is not installed")
     ext = os.path.splitext(path)[1].lower().lstrip(".")
     try:
         if ext in VIDEO_EXTS:
@@ -564,11 +618,12 @@ def load_thumb_bytes(path, target=THUMB_PX):
             return _video_placeholder_bytes(ext), None   # 백엔드 없으면 재생 타일
         if ext in RAW_EXTS:
             if rawpy is None:
-                return None, "rawpy 미설치 (RAW)"
+                return None, L("rawpy 미설치 (RAW)", "rawpy is not installed (RAW)")
             im = _raw_to_pil(path)
         elif ext in HEIC_EXTS:
             if not HEIF_OK:
-                return None, "pillow-heif 미설치 (HEIC)"
+                return None, L("pillow-heif 미설치 (HEIC)",
+                    "pillow-heif is not installed (HEIC)")
             im = Image.open(path)
             try:
                 im = ImageOps.exif_transpose(im)
@@ -587,7 +642,8 @@ def load_thumb_bytes(path, target=THUMB_PX):
         return buf.getvalue(), None
     except Exception as e:
         if is_cloud_placeholder(path):
-            return None, f"{CLOUD_ERR} — 내려받은 뒤 다시 분석하세요"
+            return None, L(f"{CLOUD_ERRS[0]} — 내려받은 뒤 다시 분석하세요",
+                           f"{CLOUD_ERRS[1]} — download it, then analyze again")
         return None, f"{type(e).__name__}: {e}"
 
 
@@ -613,7 +669,8 @@ def find_marker_folders(root, marker=MARKER_FOLDER, progress=None, should_stop=N
         dirnames[:] = keep
         visited += 1
         if progress and visited % 50 == 0:
-            progress(f"'{marker}' 폴더 검색 중…  {len(found)}개 발견")
+            progress(L(f"'{marker}' 폴더 검색 중…  {len(found)}개 발견",
+                f"Searching for '{marker}' folders…  {len(found)} found"))
     found.sort(key=str.lower)
     return found
 
@@ -681,7 +738,7 @@ class ThumbWorker(QThread):
             if data:
                 self.thumb_ready.emit(row, data)
             else:
-                self.thumb_failed.emit(row, err or "알 수 없는 오류")
+                self.thumb_failed.emit(row, err or L("알 수 없는 오류", "Unknown error"))
             self.progress.emit(i, total)
 
 
@@ -774,9 +831,9 @@ def show_path_menu(widget, global_pos, path):
     """우클릭 메뉴: 탐색기에서 열기 + 경로 복사."""
     menu = QMenu(widget)
     is_dir = os.path.isdir(path)
-    act_open = menu.addAction("탐색기에서 폴더 열기" if is_dir else "탐색기에서 위치 열기")
+    act_open = menu.addAction(L("탐색기에서 폴더 열기", "Open folder in Explorer") if is_dir else L("탐색기에서 위치 열기", "Show in Explorer"))
     act_open.triggered.connect(lambda: reveal_in_explorer(path))
-    act_copy = menu.addAction("경로 복사")
+    act_copy = menu.addAction(L("경로 복사", "Copy path"))
     act_copy.triggered.connect(
         lambda: QApplication.clipboard().setText(os.path.abspath(path)))
     menu.exec(global_pos)
@@ -874,7 +931,7 @@ class FlowLayout(QLayout):
 
 def set_thumb_error_icon(lbl, msg):
     """실패 원인에 맞는 아이콘: 온라인 전용(클라우드) 파일은 ☁, 그 외 오류는 ⚠."""
-    if msg.startswith(CLOUD_ERR):
+    if msg.startswith(CLOUD_ERRS):
         lbl.setText("☁")
         lbl.setStyleSheet("border:0; color:#5b9bd5; font-size:30px;")
     else:
@@ -910,7 +967,7 @@ class ThumbWidget(QFrame):
 
     def set_error(self, msg):
         set_thumb_error_icon(self.img, msg)
-        self.setToolTip(f"썸네일 실패: {msg}")
+        self.setToolTip(L(f"썸네일 실패: {msg}", f"Thumbnail failed: {msg}"))
 
     def contextMenuEvent(self, e):
         show_path_menu(self, e.globalPos(), self.path)
@@ -951,7 +1008,8 @@ class PreviewThumb(QFrame):
 
     def set_error(self, msg):
         set_thumb_error_icon(self.img, msg)
-        self.setToolTip(f"썸네일 실패: {msg}\n{self.path}")
+        self.setToolTip(L(f"썸네일 실패: {msg}\n{self.path}",
+            f"Thumbnail failed: {msg}\n{self.path}"))
 
     def contextMenuEvent(self, e):
         show_path_menu(self, e.globalPos(), self.path)
@@ -978,12 +1036,14 @@ class DatedThumb(QFrame):
         self.lbl.setObjectName("caption")
         self.lbl.setAlignment(Qt.AlignHCenter)
         self.lbl.setToolTip(path)
-        self.date = QLabel(date_str if reliable else f"{date_str} (수정일)")
+        self.date = QLabel(date_str if reliable else L(f"{date_str} (수정일)", f"{date_str} (modified)"))
         self.date.setObjectName("captionDate" if reliable else "captionDateWarn")
         if not reliable:
             self.date.setToolTip(
-                "촬영일 정보가 없어 파일 수정시각을 사용했습니다.\n"
-                "다른 곳에서 복사한 파일은 실제 촬영일과 다를 수 있습니다.")
+                L("촬영일 정보가 없어 파일 수정시각을 사용했습니다.\n"
+                "다른 곳에서 복사한 파일은 실제 촬영일과 다를 수 있습니다.",
+                    "No capture date was found, so the file\'s modified time is used.\n"
+                "For files copied from elsewhere it may differ from the real capture date."))
         self.date.setAlignment(Qt.AlignHCenter)
         v.addWidget(self.img, 0, Qt.AlignHCenter)
         v.addWidget(self.lbl)
@@ -994,7 +1054,8 @@ class DatedThumb(QFrame):
 
     def set_error(self, msg):
         set_thumb_error_icon(self.img, msg)
-        self.setToolTip(f"썸네일 실패: {msg}\n{self.path}")
+        self.setToolTip(L(f"썸네일 실패: {msg}\n{self.path}",
+            f"Thumbnail failed: {msg}\n{self.path}"))
 
     def contextMenuEvent(self, e):
         show_path_menu(self, e.globalPos(), self.path)
@@ -1058,12 +1119,12 @@ class CullTab(WorkerSlotsMixin, QWidget):
 
         top = QHBoxLayout()
         top.setSpacing(8)
-        self.btn_pick = QPushButton("폴더 선택")
-        self.lbl_path = QLabel("(폴더 미선택)")
+        self.btn_pick = QPushButton(L("폴더 선택", "Choose folder"))
+        self.lbl_path = QLabel(L("(폴더 미선택)", "(no folder selected)"))
         self.lbl_path.setObjectName("pathLabel")
-        self.chk_recursive = QCheckBox("하위 폴더 포함")
+        self.chk_recursive = QCheckBox(L("하위 폴더 포함", "Include subfolders"))
         self.chk_recursive.setChecked(True)
-        self.btn_scan = QPushButton("스캔")
+        self.btn_scan = QPushButton(L("스캔", "Scan"))
         self.btn_scan.setObjectName("primary")
         top.addWidget(self.btn_pick)
         top.addWidget(self.lbl_path, 1)
@@ -1083,12 +1144,12 @@ class CullTab(WorkerSlotsMixin, QWidget):
 
         bottom = QHBoxLayout()
         bottom.setSpacing(8)
-        self.btn_all = QPushButton("전체 선택")
-        self.btn_none = QPushButton("전체 해제")
+        self.btn_all = QPushButton(L("전체 선택", "Select all"))
+        self.btn_none = QPushButton(L("전체 해제", "Select none"))
         self.bar = make_progress_bar()
         self.lbl_status = QLabel("")
         self.lbl_status.setObjectName("muted")
-        self.btn_trash = QPushButton("선택 항목 휴지통으로")
+        self.btn_trash = QPushButton(L("선택 항목 휴지통으로", "Send selected to Recycle Bin"))
         self.btn_trash.setObjectName("danger")
         bottom.addWidget(self.btn_all)
         bottom.addWidget(self.btn_none)
@@ -1116,7 +1177,7 @@ class CullTab(WorkerSlotsMixin, QWidget):
 
     def pick_folder(self):
         d = QFileDialog.getExistingDirectory(
-            self, "사진 폴더 선택", self.folder or load_last_folder())
+            self, L("사진 폴더 선택", "Choose photo folder"), self.folder or load_last_folder())
         if d:
             self.set_folder(d)
             save_last_folder(d)
@@ -1149,7 +1210,7 @@ class CullTab(WorkerSlotsMixin, QWidget):
     def _set_busy(self, busy):
         """스캔 중에는 스캔 버튼이 '취소' 버튼으로 바뀐다."""
         self._busy = busy
-        self.btn_scan.setText("취소" if busy else "스캔")
+        self.btn_scan.setText(L("취소", "Cancel") if busy else L("스캔", "Scan"))
         self.btn_pick.setEnabled(not busy)
         self.btn_trash.setEnabled(not busy)
         if busy:
@@ -1167,15 +1228,15 @@ class CullTab(WorkerSlotsMixin, QWidget):
         if getattr(self, "_busy", False):   # 작업 중 → 취소
             if self.op_worker and self.op_worker.isRunning():
                 self.op_worker.stop()       # 부분 결과는 done으로 도착
-                self.lbl_status.setText("중단 중…")
+                self.lbl_status.setText(L("중단 중…", "Stopping…"))
             else:
                 if self.scan_worker:
                     self.scan_worker.stop()
                 self._set_busy(False)
-                self.lbl_status.setText("취소됨")
+                self.lbl_status.setText(L("취소됨", "Cancelled"))
             return
         if not self.folder:
-            QMessageBox.warning(self, "안내", "폴더를 먼저 선택하세요.")
+            QMessageBox.warning(self, L("안내", "Notice"), L("폴더를 먼저 선택하세요.", "Choose a folder first."))
             return
         if self.scan_worker:
             self.scan_worker.stop()
@@ -1184,7 +1245,7 @@ class CullTab(WorkerSlotsMixin, QWidget):
 
         # 무거운 폴더 순회는 백그라운드에서 (UI 멈춤 방지)
         self._set_busy(True)
-        self.lbl_status.setText("스캔 준비 중…")
+        self.lbl_status.setText(L("스캔 준비 중…", "Preparing scan…"))
         folder = self.folder
         self._scan_root = folder   # 스캔 도중 폴더가 바뀌어도 표시는 이 기준
         self._status_suffix = ""
@@ -1203,12 +1264,12 @@ class CullTab(WorkerSlotsMixin, QWidget):
 
     def _on_scan_failed(self, msg):
         self._set_busy(False)
-        self.lbl_status.setText(f"스캔 오류: {msg}")
+        self.lbl_status.setText(L(f"스캔 오류: {msg}", f"Scan error: {msg}"))
 
     def _on_scan_done(self, cands):
         self._set_busy(False)
         if not cands:
-            self.lbl_status.setText("삭제 후보가 없습니다.")
+            self.lbl_status.setText(L("삭제 후보가 없습니다.", "No files to delete were found."))
             return
 
         # 표시 상한 (메모리/속도 보호 — ⚙ 설정에서 변경 가능)
@@ -1218,13 +1279,18 @@ class CullTab(WorkerSlotsMixin, QWidget):
         if total_found > max_thumbs:
             cands = cands[:max_thumbs]
             self._status_suffix = (
-                f" — 전체 {total_found}개 중 {max_thumbs}개만 표시")
+                L(f" — 전체 {total_found}개 중 {max_thumbs}개만 표시",
+                    f" — showing {max_thumbs} of {total_found}"))
             QMessageBox.information(
-                self, "안내",
-                f"삭제 후보가 {total_found}개로 많아 앞의 {max_thumbs}개만 표시합니다.\n"
+                self, L("안내", "Notice"),
+                L(f"삭제 후보가 {total_found}개로 많아 앞의 {max_thumbs}개만 표시합니다.\n"
                 f"표시된 항목을 처리한 뒤 다시 스캔하거나,\n"
                 f"하위 폴더별로 나눠 스캔하세요.\n"
-                f"(표시 상한은 ⚙ 설정에서 바꿀 수 있습니다)")
+                f"(표시 상한은 ⚙ 설정에서 바꿀 수 있습니다)",
+                    f"{total_found} candidates were found; only the first {max_thumbs} are shown.\n"
+                f"Handle the ones shown and scan again,\n"
+                f"or scan one subfolder at a time.\n"
+                f"(The limit can be changed in ⚙ Settings)"))
 
         # 폴더별로 묶기
         by_folder = defaultdict(list)
@@ -1240,9 +1306,10 @@ class CullTab(WorkerSlotsMixin, QWidget):
             except ValueError:
                 rel = folder
             if rel == ".":
-                rel = "(최상위)"
+                rel = L("(최상위)", "(top level)")
 
-            header = PathLabel(folder, f"📁  {rel}      {len(paths)}개")
+            header = PathLabel(folder, L(f"📁  {rel}      {len(paths)}개",
+                f"📁  {rel}      {len(paths)} files"))
             header.setObjectName("sectionHeader")
             self.vbox.insertWidget(insert_at, header)
             insert_at += 1
@@ -1258,7 +1325,8 @@ class CullTab(WorkerSlotsMixin, QWidget):
             insert_at += 1
 
         self.lbl_status.setText(
-            f"폴더 {len(by_folder)}곳 · 후보 {len(cands)}개 · 썸네일 로딩 중...")
+            L(f"폴더 {len(by_folder)}곳 · 후보 {len(cands)}개 · 썸네일 로딩 중...",
+                f"Folders: {len(by_folder)} · candidates: {len(cands)} · loading thumbnails..."))
         self.worker = ThumbWorker(worker_items)
         self.worker.thumb_ready.connect(self.on_thumb)
         self.worker.thumb_failed.connect(self.on_thumb_failed)
@@ -1285,13 +1353,14 @@ class CullTab(WorkerSlotsMixin, QWidget):
         if done >= total:
             self.bar.hide()
             self.lbl_status.setText(
-                f"후보 {total}개 (체크된 항목이 삭제 대상)"
+                L(f"후보 {total}개 (체크된 항목이 삭제 대상)",
+                    f"Candidates: {total} (ticked items will be deleted)")
                 + getattr(self, "_status_suffix", ""))
         else:
             self.bar.setRange(0, total)
             self.bar.setValue(done)
             self.bar.show()
-            self.lbl_status.setText(f"썸네일 로딩 {done}/{total}")
+            self.lbl_status.setText(L(f"썸네일 로딩 {done}/{total}", f"Loading thumbnails {done}/{total}"))
 
     def set_all(self, state):
         checked = (state == Qt.Checked)
@@ -1304,15 +1373,17 @@ class CullTab(WorkerSlotsMixin, QWidget):
     def send_trash(self):
         paths = self.checked_paths()
         if not paths:
-            QMessageBox.information(self, "안내", "체크된 항목이 없습니다.")
+            QMessageBox.information(self, L("안내", "Notice"), L("체크된 항목이 없습니다.", "Nothing is ticked."))
             return
         if send2trash is None:
-            QMessageBox.critical(self, "오류",
-                                 "send2trash 가 설치되어 있지 않습니다.\n"
-                                 "pip install send2trash")
+            QMessageBox.critical(self, L("오류", "Error"),
+                                 L("send2trash 가 설치되어 있지 않습니다.\n"
+                                 "pip install send2trash",
+                                     "send2trash is not installed.\npip install send2trash"))
             return
         r = QMessageBox.question(
-            self, "확인", f"{len(paths)}개 파일을 휴지통으로 보냅니다.\n계속할까요?",
+            self, L("확인", "Confirm"), L(f"{len(paths)}개 파일을 휴지통으로 보냅니다.\n계속할까요?",
+                f"{len(paths)} files will be sent to the Recycle Bin.\nContinue?"),
             QMessageBox.Yes | QMessageBox.No)
         if r != QMessageBox.Yes:
             return
@@ -1333,7 +1404,8 @@ class CullTab(WorkerSlotsMixin, QWidget):
                 except Exception as e:
                     failed.append(f"{os.path.basename(p)}: {e}")
                 if i % 5 == 0 or i == total:
-                    progress(f"휴지통으로 보내는 중…  {i}/{total}")
+                    progress(L(f"휴지통으로 보내는 중…  {i}/{total}",
+                        f"Sending to Recycle Bin…  {i}/{total}"))
                     fraction(i, total)
             return {"done": done, "failed": failed, "stopped": False}
 
@@ -1347,12 +1419,15 @@ class CullTab(WorkerSlotsMixin, QWidget):
     def _on_trash_done(self, res):
         self._set_busy(False)
         self.scan()  # 새로고침
-        msg = f"{res['done']}개를 휴지통으로 보냈습니다."
+        msg = L(f"{res['done']}개를 휴지통으로 보냈습니다.",
+            f"Sent {res['done']} files to the Recycle Bin.")
         if res["stopped"]:
-            msg = f"중단됨 — {res['done']}개만 휴지통으로 보냈습니다."
+            msg = L(f"중단됨 — {res['done']}개만 휴지통으로 보냈습니다.",
+                f"Stopped — only {res['done']} files were sent to the Recycle Bin.")
         if res["failed"]:
-            msg += f"\n실패 {len(res['failed'])}개:\n" + "\n".join(res["failed"][:20])
-        QMessageBox.information(self, "완료", msg)
+            msg += L(f"\n실패 {len(res['failed'])}개:\n",
+                f"\nFailed: {len(res['failed'])}\n") + "\n".join(res["failed"][:20])
+        QMessageBox.information(self, L("완료", "Done"), msg)
 
 
 # ============================================================================
@@ -1374,11 +1449,11 @@ class DateTab(WorkerSlotsMixin, QWidget):
 
         top = QHBoxLayout()
         top.setSpacing(8)
-        self.btn_pick = QPushButton("폴더 선택")
-        self.lbl_path = QLabel("(폴더 미선택)")
+        self.btn_pick = QPushButton(L("폴더 선택", "Choose folder"))
+        self.lbl_path = QLabel(L("(폴더 미선택)", "(no folder selected)"))
         self.lbl_path.setObjectName("pathLabel")
-        self.chk_recursive = QCheckBox("하위 폴더 포함")
-        self.btn_scan = QPushButton("분석")
+        self.chk_recursive = QCheckBox(L("하위 폴더 포함", "Include subfolders"))
+        self.btn_scan = QPushButton(L("분석", "Analyze"))
         self.btn_scan.setObjectName("primary")
         top.addWidget(self.btn_pick)
         top.addWidget(self.lbl_path, 1)
@@ -1388,11 +1463,11 @@ class DateTab(WorkerSlotsMixin, QWidget):
         # 정렬 토글 + 폴더 형식 선택
         sortbar = QHBoxLayout()
         sortbar.setSpacing(6)
-        lbl_sort = QLabel("정렬")
+        lbl_sort = QLabel(L("정렬", "Sort"))
         lbl_sort.setObjectName("muted")
-        self.btn_sort_name = QPushButton("파일명순")
-        self.btn_sort_date = QPushButton("촬영일순")
-        lbl_fmt = QLabel("폴더 형식")
+        self.btn_sort_name = QPushButton(L("파일명순", "By name"))
+        self.btn_sort_date = QPushButton(L("촬영일순", "By capture date"))
+        lbl_fmt = QLabel(L("폴더 형식", "Folder format"))
         lbl_fmt.setObjectName("muted")
         self.cmb_format = QComboBox()
         for key, label, fmt in DATE_FORMATS:
@@ -1401,8 +1476,10 @@ class DateTab(WorkerSlotsMixin, QWidget):
         idx = self.cmb_format.findData(saved_key)
         if idx >= 0:
             self.cmb_format.setCurrentIndex(idx)
-        self.cmb_format.setToolTip("촬영일 폴더의 이름 형식을 선택합니다.\n"
-                                   "YYYY/MM은 연도 폴더 아래 월 폴더로 중첩됩니다.")
+        self.cmb_format.setToolTip(L("촬영일 폴더의 이름 형식을 선택합니다.\n"
+                                   "YYYY/MM은 연도 폴더 아래 월 폴더로 중첩됩니다.",
+            "Choose the name format of the date folders.\n"
+                                   "YYYY/MM nests a month folder inside a year folder."))
         sortbar.addWidget(lbl_sort)
         sortbar.addWidget(self.btn_sort_name)
         sortbar.addWidget(self.btn_sort_date)
@@ -1427,11 +1504,13 @@ class DateTab(WorkerSlotsMixin, QWidget):
         bottom.addWidget(self.bar)
         self.lbl_status = QLabel("")
         self.lbl_status.setObjectName("muted")
-        self.btn_undo = QPushButton("실행 취소 (되돌리기)")
+        self.btn_undo = QPushButton(L("실행 취소 (되돌리기)", "Undo last move"))
         self.btn_undo.setEnabled(False)
-        self.btn_undo.setToolTip("가장 최근 이동을 원래 위치로 되돌립니다.\n"
-                                 "(프로그램을 켠 뒤 실행한 이동만 가능)")
-        self.btn_run = QPushButton("실행 (날짜별 폴더로 이동)")
+        self.btn_undo.setToolTip(L("가장 최근 이동을 원래 위치로 되돌립니다.\n"
+                                 "(프로그램을 켠 뒤 실행한 이동만 가능)",
+            "Puts the most recent move back where it was.\n"
+                                 "(Only moves made since the program was started)"))
+        self.btn_run = QPushButton(L("실행 (날짜별 폴더로 이동)", "Run (move into date folders)"))
         self.btn_run.setObjectName("primary")
         bottom.addWidget(self.lbl_status, 1)
         bottom.addWidget(self.btn_undo)
@@ -1461,7 +1540,7 @@ class DateTab(WorkerSlotsMixin, QWidget):
 
     def pick_folder(self):
         d = QFileDialog.getExistingDirectory(
-            self, "정리할 폴더 선택", self.folder or load_last_folder())
+            self, L("정리할 폴더 선택", "Choose folder to sort"), self.folder or load_last_folder())
         if d:
             self.set_folder(d)
             save_last_folder(d)
@@ -1481,7 +1560,8 @@ class DateTab(WorkerSlotsMixin, QWidget):
                 != os.path.normcase(os.path.abspath(self.plan_root))):
             self.plan = []
             self.render_plan()
-            self.lbl_status.setText("폴더가 바뀌었습니다. 다시 분석하세요.")
+            self.lbl_status.setText(L("폴더가 바뀌었습니다. 다시 분석하세요.",
+                "The folder has changed. Analyze again."))
 
     def _refresh_sort_buttons(self):
         for btn, mode in ((self.btn_sort_name, "name"), (self.btn_sort_date, "date")):
@@ -1513,7 +1593,7 @@ class DateTab(WorkerSlotsMixin, QWidget):
     def _set_busy(self, busy):
         """분석 중에는 분석 버튼이 '취소' 버튼으로 바뀐다."""
         self._busy = busy
-        self.btn_scan.setText("취소" if busy else "분석")
+        self.btn_scan.setText(L("취소", "Cancel") if busy else L("분석", "Analyze"))
         self.btn_pick.setEnabled(not busy)
         self.btn_run.setEnabled(not busy)
         self.btn_sort_name.setEnabled(not busy)
@@ -1535,15 +1615,15 @@ class DateTab(WorkerSlotsMixin, QWidget):
         if getattr(self, "_busy", False):   # 작업 중 → 취소
             if self.op_worker and self.op_worker.isRunning():
                 self.op_worker.stop()       # 부분 결과는 done으로 도착
-                self.lbl_status.setText("중단 중…")
+                self.lbl_status.setText(L("중단 중…", "Stopping…"))
             else:
                 if self.scan_worker:
                     self.scan_worker.stop()
                 self._set_busy(False)
-                self.lbl_status.setText("취소됨")
+                self.lbl_status.setText(L("취소됨", "Cancelled"))
             return
         if not self.folder:
-            QMessageBox.warning(self, "안내", "폴더를 먼저 선택하세요.")
+            QMessageBox.warning(self, L("안내", "Notice"), L("폴더를 먼저 선택하세요.", "Choose a folder first."))
             return
         if self.scan_worker:
             self.scan_worker.stop()
@@ -1554,7 +1634,7 @@ class DateTab(WorkerSlotsMixin, QWidget):
 
         # 촬영일 분석은 파일마다 EXIF를 읽어 느리므로 백그라운드에서 진행
         self._set_busy(True)
-        self.lbl_status.setText("분석 준비 중…")
+        self.lbl_status.setText(L("분석 준비 중…", "Preparing analysis…"))
         folder = self.folder
         recursive = self.chk_recursive.isChecked()
         fmt = self.current_format()
@@ -1584,7 +1664,8 @@ class DateTab(WorkerSlotsMixin, QWidget):
                 if dt is not None:
                     plan.append((full, date_folder_name(dt, fmt), dt, reliable))
                 if i % 25 == 0 or i == total:
-                    progress(f"촬영일 분석 중…  {i}/{total}")
+                    progress(L(f"촬영일 분석 중…  {i}/{total}",
+                        f"Reading capture dates…  {i}/{total}"))
                     fraction(i, total)
             return folder, plan
 
@@ -1597,7 +1678,7 @@ class DateTab(WorkerSlotsMixin, QWidget):
 
     def _on_analyze_failed(self, msg):
         self._set_busy(False)
-        self.lbl_status.setText(f"분석 오류: {msg}")
+        self.lbl_status.setText(L(f"분석 오류: {msg}", f"Analysis error: {msg}"))
 
     def _on_analyze_done(self, result):
         self._set_busy(False)
@@ -1620,7 +1701,7 @@ class DateTab(WorkerSlotsMixin, QWidget):
         self.previews = []
 
         if not self.plan:
-            self.lbl_status.setText("대상 파일이 없습니다.")
+            self.lbl_status.setText(L("대상 파일이 없습니다.", "No files to sort were found."))
             return
 
         # 대상 날짜 폴더별로 묶기
@@ -1642,7 +1723,8 @@ class DateTab(WorkerSlotsMixin, QWidget):
             if shown >= max_thumbs:
                 break
             entries = sorted(by_folder[folder], key=keyfn)
-            header = QLabel(f"🗓  {folder}      {len(entries)}개")
+            header = QLabel(L(f"🗓  {folder}      {len(entries)}개",
+                f"🗓  {folder}      {len(entries)} files"))
             header.setObjectName("sectionHeader")
             self.vbox.insertWidget(insert_at, header)
             insert_at += 1
@@ -1660,18 +1742,22 @@ class DateTab(WorkerSlotsMixin, QWidget):
 
         omitted = len(self.plan) - shown
         if omitted > 0:
-            note = QLabel(f"⚠  미리보기는 {shown}개까지만 표시합니다 "
-                          f"(나머지 {omitted}개 생략 — 이동은 전체 대상)")
+            note = QLabel(L(f"⚠  미리보기는 {shown}개까지만 표시합니다 "
+                          f"(나머지 {omitted}개 생략 — 이동은 전체 대상)",
+                f"⚠  Only {shown} previews are shown "
+                          f"({omitted} more omitted — all files will be moved)"))
             note.setObjectName("sectionHeader")
             self.vbox.insertWidget(insert_at, note)
             insert_at += 1
 
         n_mtime = sum(1 for _s, _f, _d, reliable in self.plan if not reliable)
-        status = f"대상 {len(self.plan)}개 · 폴더 {len(by_folder)}곳"
+        status = L(f"대상 {len(self.plan)}개 · 폴더 {len(by_folder)}곳",
+            f"Files: {len(self.plan)} · folders: {len(by_folder)}")
         if n_mtime:
-            status += f" · 촬영일 없음 {n_mtime}개 (수정일 기준)"
+            status += L(f" · 촬영일 없음 {n_mtime}개 (수정일 기준)",
+                f" · no capture date: {n_mtime} (modified date used)")
         if omitted > 0:
-            status += f" · 미리보기 {shown}개만 표시"
+            status += L(f" · 미리보기 {shown}개만 표시", f" · showing {shown} previews only")
         self.lbl_status.setText(status)
         if worker_items:
             self.worker = ThumbWorker(worker_items)
@@ -1715,23 +1801,28 @@ class DateTab(WorkerSlotsMixin, QWidget):
                 mt = datetime.fromtimestamp(st.st_mtime)
                 return f"{human_size(st.st_size)} · {mt:%Y-%m-%d %H:%M}"
             except OSError:
-                return "정보 없음"
+                return L("정보 없음", "no information")
 
         box = QMessageBox(self)
-        box.setWindowTitle("같은 이름 파일 있음")
+        box.setWindowTitle(L("같은 이름 파일 있음", "A file with the same name exists"))
         box.setIcon(QMessageBox.Question)
         box.setText(
-            f"대상 폴더에 같은 이름의 파일이 이미 있습니다.\n\n"
+            L(f"대상 폴더에 같은 이름의 파일이 이미 있습니다.\n\n"
             f"파일:  {os.path.basename(dst)}\n"
             f"  • 이동할 파일:  {info(src)}\n"
             f"  • 기존 파일:     {info(dst)}\n\n"
-            f"어떻게 할까요?")
-        chk = QCheckBox("남은 충돌에 모두 적용")
+            f"어떻게 할까요?",
+                f"A file with the same name already exists in the target folder.\n\n"
+            f"File:  {os.path.basename(dst)}\n"
+            f"  • File to move:  {info(src)}\n"
+            f"  • Existing file:  {info(dst)}\n\n"
+            f"What should be done?"))
+        chk = QCheckBox(L("남은 충돌에 모두 적용", "Apply to all remaining conflicts"))
         box.setCheckBox(chk)
-        b_over = box.addButton("덮어쓰기", QMessageBox.DestructiveRole)
-        b_ren = box.addButton("이름 바꿔 이동", QMessageBox.AcceptRole)
-        b_skip = box.addButton("건너뛰기", QMessageBox.ActionRole)
-        box.addButton("취소 (중단)", QMessageBox.RejectRole)
+        b_over = box.addButton(L("덮어쓰기", "Overwrite"), QMessageBox.DestructiveRole)
+        b_ren = box.addButton(L("이름 바꿔 이동", "Rename and move"), QMessageBox.AcceptRole)
+        b_skip = box.addButton(L("건너뛰기", "Skip"), QMessageBox.ActionRole)
+        box.addButton(L("취소 (중단)", "Cancel (stop)"), QMessageBox.RejectRole)
         box.setDefaultButton(b_ren)
         box.exec()
         clicked = box.clickedButton()
@@ -1784,12 +1875,14 @@ class DateTab(WorkerSlotsMixin, QWidget):
 
     def run_move(self):
         if not self.plan:
-            QMessageBox.information(self, "안내", "먼저 분석을 실행하세요.")
+            QMessageBox.information(self, L("안내", "Notice"), L("먼저 분석을 실행하세요.", "Run an analysis first."))
             return
         r = QMessageBox.question(
-            self, "확인",
-            f"{len(self.plan)}개 파일을 촬영일 폴더로 이동합니다.\n"
+            self, L("확인", "Confirm"),
+            L(f"{len(self.plan)}개 파일을 촬영일 폴더로 이동합니다.\n"
             f"위치: {self.plan_root}\n계속할까요?",
+                f"{len(self.plan)} files will be moved into capture-date folders.\n"
+            f"Location: {self.plan_root}\nContinue?"),
             QMessageBox.Yes | QMessageBox.No)
         if r != QMessageBox.Yes:
             return
@@ -1797,7 +1890,7 @@ class DateTab(WorkerSlotsMixin, QWidget):
         if ops is None:
             return
         if not ops:
-            QMessageBox.information(self, "안내", "이동할 파일이 없습니다.")
+            QMessageBox.information(self, L("안내", "Notice"), L("이동할 파일이 없습니다.", "There are no files to move."))
             return
 
         # 실제 이동은 백그라운드에서 (창 멈춤 방지, 취소 가능)
@@ -1834,7 +1927,7 @@ class DateTab(WorkerSlotsMixin, QWidget):
                 except Exception as e:
                     failed.append(f"{os.path.basename(src)}: {e}")
                 if i % 10 == 0 or i == total:
-                    progress(f"이동 중…  {i}/{total}")
+                    progress(L(f"이동 중…  {i}/{total}", f"Moving…  {i}/{total}"))
                     fraction(i, total)
             return {"moved": moved, "skipped": skipped, "failed": failed,
                     "moves": moves, "stopped": stopped, "root": root}
@@ -1858,29 +1951,34 @@ class DateTab(WorkerSlotsMixin, QWidget):
             {os.path.dirname(s) for s, _d in moves}, root)
         self.analyze()
         if res["stopped"]:
-            msg = f"중단됨 — {res['moved']}개만 이동했습니다."
+            msg = L(f"중단됨 — {res['moved']}개만 이동했습니다.",
+                f"Stopped — only {res['moved']} files were moved.")
         else:
-            msg = f"{res['moved']}개 이동 완료."
+            msg = L(f"{res['moved']}개 이동 완료.", f"Moved {res['moved']} files.")
         if res["skipped"]:
-            msg += f"\n건너뜀 {res['skipped']}개."
+            msg += L(f"\n건너뜀 {res['skipped']}개.", f"\nSkipped: {res['skipped']}.")
         if cleaned:
-            msg += f"\n비게 된 날짜 폴더 {cleaned}개 정리."
+            msg += L(f"\n비게 된 날짜 폴더 {cleaned}개 정리.",
+                f"\nRemoved {cleaned} date folders that became empty.")
         if moves:
-            msg += "\n(잘못 이동했다면 [실행 취소] 버튼으로 되돌릴 수 있습니다)"
+            msg += L("\n(잘못 이동했다면 [실행 취소] 버튼으로 되돌릴 수 있습니다)",
+                "\n(If the move was a mistake, the [Undo last move] button puts the files back)")
         if res["failed"]:
-            msg += (f"\n실패 {len(res['failed'])}개:\n"
+            msg += (L(f"\n실패 {len(res['failed'])}개:\n",
+                f"\nFailed: {len(res['failed'])}\n")
                     + "\n".join(res["failed"][:15]))
-        QMessageBox.information(self, "완료", msg)
+        QMessageBox.information(self, L("완료", "Done"), msg)
 
     def undo_move(self):
         """가장 최근 이동을 원래 위치로 되돌린다 (백그라운드, 취소 가능)."""
         if not self.undo_stack:
-            QMessageBox.information(self, "안내", "되돌릴 이동 기록이 없습니다.")
+            QMessageBox.information(self, L("안내", "Notice"), L("되돌릴 이동 기록이 없습니다.", "There is no move to undo."))
             return
         root, moves = self.undo_stack[-1]
         r = QMessageBox.question(
-            self, "실행 취소",
-            f"가장 최근에 이동한 {len(moves)}개 파일을 원래 위치로 되돌립니다.\n계속할까요?",
+            self, L("실행 취소", "Undo"),
+            L(f"가장 최근에 이동한 {len(moves)}개 파일을 원래 위치로 되돌립니다.\n계속할까요?",
+                f"The {len(moves)} files moved most recently will be put back where they were.\nContinue?"),
             QMessageBox.Yes | QMessageBox.No)
         if r != QMessageBox.Yes:
             return
@@ -1900,11 +1998,13 @@ class DateTab(WorkerSlotsMixin, QWidget):
                 try:
                     if not os.path.exists(dst):
                         failed.append(
-                            f"{os.path.basename(dst)}: 파일이 그 위치에 없음")
+                            L(f"{os.path.basename(dst)}: 파일이 그 위치에 없음",
+                                f"{os.path.basename(dst)}: the file is no longer there"))
                         continue   # 복구 불가 — 기록에서 제외
                     if os.path.exists(src):
                         failed.append(
-                            f"{os.path.basename(dst)}: 원래 위치에 같은 이름 파일이 있음")
+                            L(f"{os.path.basename(dst)}: 원래 위치에 같은 이름 파일이 있음",
+                                f"{os.path.basename(dst)}: a file with the same name is in the original location"))
                         left.append((src, dst))
                         continue
                     os.makedirs(os.path.dirname(src), exist_ok=True)
@@ -1915,7 +2015,7 @@ class DateTab(WorkerSlotsMixin, QWidget):
                     failed.append(f"{os.path.basename(dst)}: {e}")
                     left.append((src, dst))
                 if i % 10 == 0 or i == total:
-                    progress(f"되돌리는 중…  {i}/{total}")
+                    progress(L(f"되돌리는 중…  {i}/{total}", f"Putting back…  {i}/{total}"))
                     fraction(i, total)
             return {"restored": restored, "failed": failed, "left": left,
                     "dirs": made_dirs, "root": root}
@@ -1935,14 +2035,18 @@ class DateTab(WorkerSlotsMixin, QWidget):
         # 비게 된 날짜 폴더 정리 (날짜 이름 폴더만, root 안쪽에서만)
         remove_empty_date_dirs(res["dirs"], res["root"])
         self.analyze()
-        msg = f"{res['restored']}개 파일을 원래 위치로 되돌렸습니다."
+        msg = L(f"{res['restored']}개 파일을 원래 위치로 되돌렸습니다.",
+            f"Put {res['restored']} files back where they were.")
         if res["left"]:
-            msg += (f"\n남은 {len(res['left'])}개는 [실행 취소]를 다시 누르면 "
-                    f"재시도합니다.")
+            msg += (L(f"\n남은 {len(res['left'])}개는 [실행 취소]를 다시 누르면 "
+                    f"재시도합니다.",
+                f"\nThe remaining {len(res['left'])} will be retried when you press "
+                    f"[Undo last move] again."))
         if res["failed"]:
-            msg += (f"\n실패 {len(res['failed'])}개:\n"
+            msg += (L(f"\n실패 {len(res['failed'])}개:\n",
+                f"\nFailed: {len(res['failed'])}\n")
                     + "\n".join(res["failed"][:15]))
-        QMessageBox.information(self, "실행 취소", msg)
+        QMessageBox.information(self, L("실행 취소", "Undo"), msg)
 
 
 # ============================================================================
@@ -1959,10 +2063,10 @@ class FolderDeleteTab(WorkerSlotsMixin, QWidget):
 
         top = QHBoxLayout()
         top.setSpacing(8)
-        self.btn_pick = QPushButton("폴더 선택")
-        self.lbl_path = QLabel("(폴더 미선택)")
+        self.btn_pick = QPushButton(L("폴더 선택", "Choose folder"))
+        self.lbl_path = QLabel(L("(폴더 미선택)", "(no folder selected)"))
         self.lbl_path.setObjectName("pathLabel")
-        lbl_marker_cap = QLabel("대상 폴더명:")
+        lbl_marker_cap = QLabel(L("대상 폴더명:", "Folder name:"))
         lbl_marker_cap.setObjectName("muted")
         top.addWidget(lbl_marker_cap)
         self.ed_marker = QLineEdit(load_marker())
@@ -1971,9 +2075,11 @@ class FolderDeleteTab(WorkerSlotsMixin, QWidget):
         self.ed_marker.setAlignment(Qt.AlignCenter)
         self.ed_marker.setPlaceholderText(MARKER_FOLDER)
         self.ed_marker.setToolTip(
-            "이 이름과 똑같은 하위 폴더를 찾아 삭제 대상으로 표시합니다.\n"
-            "(대소문자 무시 · Enter 키로 바로 스캔)")
-        self.btn_scan = QPushButton("스캔")
+            L("이 이름과 똑같은 하위 폴더를 찾아 삭제 대상으로 표시합니다.\n"
+            "(대소문자 무시 · Enter 키로 바로 스캔)",
+                "Finds subfolders with exactly this name and lists them for deletion.\n"
+            "(Case is ignored · press Enter to scan)"))
+        self.btn_scan = QPushButton(L("스캔", "Scan"))
         self.btn_scan.setObjectName("primary")
         top.addWidget(self.btn_pick)
         top.addWidget(self.lbl_path, 1)
@@ -1995,13 +2101,13 @@ class FolderDeleteTab(WorkerSlotsMixin, QWidget):
 
         bottom = QHBoxLayout()
         bottom.setSpacing(8)
-        self.btn_all = QPushButton("전체 선택")
-        self.btn_none = QPushButton("전체 해제")
+        self.btn_all = QPushButton(L("전체 선택", "Select all"))
+        self.btn_none = QPushButton(L("전체 해제", "Select none"))
         self.bar = make_progress_bar()
         self.lbl_status = QLabel("")
         self.lbl_status.setObjectName("muted")
-        self.btn_bat = QPushButton("rd 명령 .bat 내보내기")
-        self.btn_trash = QPushButton("선택 폴더 휴지통으로")
+        self.btn_bat = QPushButton(L("rd 명령 .bat 내보내기", "Export rd commands (.bat)"))
+        self.btn_trash = QPushButton(L("선택 폴더 휴지통으로", "Send selected folders to Recycle Bin"))
         self.btn_trash.setObjectName("danger")
         bottom.addWidget(self.btn_all)
         bottom.addWidget(self.btn_none)
@@ -2032,7 +2138,7 @@ class FolderDeleteTab(WorkerSlotsMixin, QWidget):
 
     def pick_folder(self):
         d = QFileDialog.getExistingDirectory(
-            self, "최상위 폴더 선택", self.root or load_last_folder())
+            self, L("최상위 폴더 선택", "Choose top folder"), self.root or load_last_folder())
         if d:
             self.set_folder(d)
             save_last_folder(d)
@@ -2067,7 +2173,7 @@ class FolderDeleteTab(WorkerSlotsMixin, QWidget):
     def _set_busy(self, busy):
         """스캔 중에는 스캔 버튼이 '취소' 버튼으로 바뀐다."""
         self._busy = busy
-        self.btn_scan.setText("취소" if busy else "스캔")
+        self.btn_scan.setText(L("취소", "Cancel") if busy else L("스캔", "Scan"))
         self.btn_pick.setEnabled(not busy)
         self.btn_trash.setEnabled(not busy)
         self.btn_bat.setEnabled(not busy)
@@ -2091,22 +2197,23 @@ class FolderDeleteTab(WorkerSlotsMixin, QWidget):
         if getattr(self, "_busy", False):   # 작업 중 → 취소
             if self.op_worker and self.op_worker.isRunning():
                 self.op_worker.stop()       # 부분 결과는 done으로 도착
-                self.lbl_status.setText("중단 중…")
+                self.lbl_status.setText(L("중단 중…", "Stopping…"))
             else:
                 if self.scan_worker:
                     self.scan_worker.stop()
                 self._set_busy(False)
-                self.lbl_status.setText("취소됨")
+                self.lbl_status.setText(L("취소됨", "Cancelled"))
             return
         if not self.root:
-            QMessageBox.warning(self, "안내", "폴더를 먼저 선택하세요.")
+            QMessageBox.warning(self, L("안내", "Notice"), L("폴더를 먼저 선택하세요.", "Choose a folder first."))
             return
         marker = self.current_marker()
         bad = set('\\/:*?"<>|') & set(marker)
         if bad:
             QMessageBox.warning(
-                self, "안내",
-                f"폴더 이름에 쓸 수 없는 문자가 있습니다: {' '.join(sorted(bad))}")
+                self, L("안내", "Notice"),
+                L(f"폴더 이름에 쓸 수 없는 문자가 있습니다: {' '.join(sorted(bad))}",
+                    f"The folder name contains characters that are not allowed: {' '.join(sorted(bad))}"))
             return
         save_marker(marker)
         if self.scan_worker:
@@ -2116,7 +2223,7 @@ class FolderDeleteTab(WorkerSlotsMixin, QWidget):
 
         # 폴더 검색 + 용량 집계는 백그라운드에서 (UI 멈춤 방지)
         self._set_busy(True)
-        self.lbl_status.setText("스캔 준비 중…")
+        self.lbl_status.setText(L("스캔 준비 중…", "Preparing scan…"))
         root = self.root
         self._scan_root = root   # 스캔 도중 폴더가 바뀌어도 표시는 이 기준
         self._last_marker = marker
@@ -2128,7 +2235,7 @@ class FolderDeleteTab(WorkerSlotsMixin, QWidget):
             for i, fpath in enumerate(folders, 1):
                 if should_stop():
                     return None
-                progress(f"폴더 용량 집계 중…  {i}/{n}")
+                progress(L(f"폴더 용량 집계 중…  {i}/{n}", f"Measuring folder sizes…  {i}/{n}"))
                 fraction(i, n)
                 cnt, size, _ = folder_stats(fpath)
                 result.append((fpath, cnt, size, list_files(fpath)))
@@ -2143,13 +2250,13 @@ class FolderDeleteTab(WorkerSlotsMixin, QWidget):
 
     def _on_scan_failed(self, msg):
         self._set_busy(False)
-        self.lbl_status.setText(f"스캔 오류: {msg}")
+        self.lbl_status.setText(L(f"스캔 오류: {msg}", f"Scan error: {msg}"))
 
     def _on_scan_done(self, folders_data):
         self._set_busy(False)
         if not folders_data:
             marker = getattr(self, "_last_marker", self.current_marker())
-            self.lbl_status.setText(f"'{marker}' 폴더가 없습니다.")
+            self.lbl_status.setText(L(f"'{marker}' 폴더가 없습니다.", f"No '{marker}' folders were found."))
             return
 
         worker_items = []
@@ -2164,10 +2271,11 @@ class FolderDeleteTab(WorkerSlotsMixin, QWidget):
             except ValueError:
                 rel = fpath
             if rel == ".":
-                rel = "(최상위)"
+                rel = L("(최상위)", "(top level)")
 
             # 폴더 헤더 = 선택(삭제) 단위 체크박스
-            chk = PathCheckBox(f"📁  {rel}      파일 {cnt}개 · {human_size(size)}", fpath)
+            chk = PathCheckBox(L(f"📁  {rel}      파일 {cnt}개 · {human_size(size)}",
+                f"📁  {rel}      {cnt} files · {human_size(size)}"), fpath)
             chk.setObjectName("folderHeader")
             chk.setChecked(True)
             chk.setToolTip(fpath)
@@ -2191,8 +2299,10 @@ class FolderDeleteTab(WorkerSlotsMixin, QWidget):
             self.vbox.insertWidget(insert_at, section)
             insert_at += 1
             if len(files) > per_folder:
-                more = QLabel(f"…외 {len(files) - per_folder}개 생략 "
-                              f"(삭제 시에는 폴더 안 전체가 포함됩니다)")
+                more = QLabel(L(f"…외 {len(files) - per_folder}개 생략 "
+                              f"(삭제 시에는 폴더 안 전체가 포함됩니다)",
+                    f"…{len(files) - per_folder} more omitted "
+                              f"(deleting includes everything in the folder)"))
                 more.setObjectName("muted")
                 self.vbox.insertWidget(insert_at, more)
                 insert_at += 1
@@ -2246,22 +2356,26 @@ class FolderDeleteTab(WorkerSlotsMixin, QWidget):
         sel_n = sum(1 for _, chk, _, _ in self.folder_checks if chk.isChecked())
         sel_f = sum(c for _, chk, c, _ in self.folder_checks if chk.isChecked())
         sel_s = sum(s for _, chk, _, s in self.folder_checks if chk.isChecked())
-        txt = (f"전체 {nf}폴더 · {tf}개 · {human_size(ts)}")
+        txt = (L(f"전체 {nf}폴더 · {tf}개 · {human_size(ts)}",
+            f"Total: {nf} folders · {tf} files · {human_size(ts)}"))
         if sel_n != nf:
-            txt += f"      |      선택 {sel_n}폴더 · {sel_f}개 · {human_size(sel_s)}"
+            txt += L(f"      |      선택 {sel_n}폴더 · {sel_f}개 · {human_size(sel_s)}",
+                f"      |      Selected: {sel_n} folders · {sel_f} files · {human_size(sel_s)}")
         self.lbl_status.setText(txt)
 
     def send_trash(self):
         paths = self.checked_paths()
         if not paths:
-            QMessageBox.information(self, "안내", "체크된 폴더가 없습니다.")
+            QMessageBox.information(self, L("안내", "Notice"), L("체크된 폴더가 없습니다.", "No folder is ticked."))
             return
         if send2trash is None:
-            QMessageBox.critical(self, "오류", "send2trash 미설치\npip install send2trash")
+            QMessageBox.critical(self, L("오류", "Error"), L("send2trash 미설치\npip install send2trash",
+                "send2trash is not installed\npip install send2trash"))
             return
         r = QMessageBox.question(
-            self, "확인",
-            f"{len(paths)}개 폴더를 (안의 모든 파일 포함) 휴지통으로 보냅니다.\n계속할까요?",
+            self, L("확인", "Confirm"),
+            L(f"{len(paths)}개 폴더를 (안의 모든 파일 포함) 휴지통으로 보냅니다.\n계속할까요?",
+                f"{len(paths)} folders (with everything inside) will be sent to the Recycle Bin.\nContinue?"),
             QMessageBox.Yes | QMessageBox.No)
         if r != QMessageBox.Yes:
             return
@@ -2276,7 +2390,8 @@ class FolderDeleteTab(WorkerSlotsMixin, QWidget):
             for i, p in enumerate(paths, 1):
                 if should_stop():
                     return {"done": done, "failed": failed, "stopped": True}
-                progress(f"휴지통으로 보내는 중…  {i}/{total}")
+                progress(L(f"휴지통으로 보내는 중…  {i}/{total}",
+                    f"Sending to Recycle Bin…  {i}/{total}"))
                 fraction(i, total)
                 try:
                     send2trash(os.path.abspath(p))
@@ -2295,21 +2410,24 @@ class FolderDeleteTab(WorkerSlotsMixin, QWidget):
     def _on_trash_done(self, res):
         self._set_busy(False)
         self.scan()
-        msg = f"{res['done']}개 폴더를 휴지통으로 보냈습니다."
+        msg = L(f"{res['done']}개 폴더를 휴지통으로 보냈습니다.",
+            f"Sent {res['done']} folders to the Recycle Bin.")
         if res["stopped"]:
-            msg = f"중단됨 — {res['done']}개 폴더만 휴지통으로 보냈습니다."
+            msg = L(f"중단됨 — {res['done']}개 폴더만 휴지통으로 보냈습니다.",
+                f"Stopped — only {res['done']} folders were sent to the Recycle Bin.")
         if res["failed"]:
-            msg += f"\n실패 {len(res['failed'])}개:\n" + "\n".join(res["failed"][:20])
-        QMessageBox.information(self, "완료", msg)
+            msg += L(f"\n실패 {len(res['failed'])}개:\n",
+                f"\nFailed: {len(res['failed'])}\n") + "\n".join(res["failed"][:20])
+        QMessageBox.information(self, L("완료", "Done"), msg)
 
     def export_bat(self):
         """예전 방식 그대로: rd /s /q 명령을 .bat 파일로 저장 (직접 확인 후 실행)."""
         paths = self.checked_paths()
         if not paths:
-            QMessageBox.information(self, "안내", "체크된 폴더가 없습니다.")
+            QMessageBox.information(self, L("안내", "Notice"), L("체크된 폴더가 없습니다.", "No folder is ticked."))
             return
         out, _ = QFileDialog.getSaveFileName(
-            self, "배치 파일 저장", os.path.join(self.root, "delete_folders.bat"),
+            self, L("배치 파일 저장", "Save batch file"), os.path.join(self.root, "delete_folders.bat"),
             "Batch (*.bat)")
         if not out:
             return
@@ -2320,22 +2438,26 @@ class FolderDeleteTab(WorkerSlotsMixin, QWidget):
                 # (안 그러면 %TEMP% 같은 이름이 다른 경로로 바뀌어 삭제될 수 있음)
                 safe = os.path.abspath(p).replace("%", "%%")
                 lines.append(f'rd /s /q "{safe}"')
-            lines += ["echo 완료", "pause", ""]
+            lines += [L("echo 완료", "echo Done"), "pause", ""]
             try:
                 data = "\r\n".join(lines).encode("cp949")
             except UnicodeEncodeError:
                 QMessageBox.warning(
-                    self, "안내",
-                    "경로에 배치 파일(.bat)로 표현할 수 없는 문자가 있어 "
+                    self, L("안내", "Notice"),
+                    L("경로에 배치 파일(.bat)로 표현할 수 없는 문자가 있어 "
                     "저장하지 않았습니다.\n"
-                    "[선택 폴더 휴지통으로]를 사용하세요.")
+                    "[선택 폴더 휴지통으로]를 사용하세요.",
+                        "A path contains characters that cannot be written in a batch file (.bat), "
+                    "so nothing was saved.\n"
+                    "Use [Send selected folders to Recycle Bin] instead."))
                 return
             with open(out, "wb") as f:
                 f.write(data)
             QMessageBox.information(
-                self, "완료", f"저장했습니다.\n{out}\n\n파일을 확인하신 뒤 직접 실행하세요.")
+                self, L("완료", "Done"), L(f"저장했습니다.\n{out}\n\n파일을 확인하신 뒤 직접 실행하세요.",
+                    f"Saved.\n{out}\n\nCheck the file, then run it yourself."))
         except Exception as e:
-            QMessageBox.critical(self, "오류", str(e))
+            QMessageBox.critical(self, L("오류", "Error"), str(e))
 
 
 # ============================================================================
@@ -2344,26 +2466,38 @@ class SettingsDialog(QDialog):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("설정")
+        self.setWindowTitle(L("설정", "Settings"))
         form = QFormLayout(self)
         form.setSpacing(10)
+
+        # 언어 — 어느 언어 화면에서도 찾을 수 있게 두 언어로 적는다
+        self.new_lang = LANG
+        self.cmb_lang = QComboBox()
+        for code, label in LANGUAGES:
+            self.cmb_lang.addItem(label, code)
+        self.cmb_lang.setCurrentIndex(max(0, self.cmb_lang.findData(LANG)))
+        form.addRow("언어 / Language:", self.cmb_lang)
 
         self.sp_max = QSpinBox()
         self.sp_max.setRange(100, 50000)
         self.sp_max.setSingleStep(100)
         self.sp_max.setValue(get_max_thumbs())
-        self.sp_max.setToolTip("중복 컬링·촬영일 정리에서 한 번에 표시할 썸네일 개수.\n"
-                               "너무 크게 잡으면 느려지거나 메모리를 많이 씁니다.")
-        form.addRow("썸네일 표시 상한:", self.sp_max)
+        self.sp_max.setToolTip(L("중복 컬링·촬영일 정리에서 한 번에 표시할 썸네일 개수.\n"
+                               "너무 크게 잡으면 느려지거나 메모리를 많이 씁니다.",
+            "Number of thumbnails shown at once in the duplicates and date tabs.\n"
+                               "A very large number is slow and uses a lot of memory."))
+        form.addRow(L("썸네일 표시 상한:", "Thumbnail limit:"), self.sp_max)
 
         self.sp_pv = QSpinBox()
         self.sp_pv.setRange(20, 5000)
         self.sp_pv.setSingleStep(20)
         self.sp_pv.setValue(get_preview_per_folder())
-        self.sp_pv.setToolTip("폴더 통째 삭제 탭에서 폴더당 미리보기 개수.")
-        form.addRow("폴더당 미리보기 상한:", self.sp_pv)
+        self.sp_pv.setToolTip(L("폴더 통째 삭제 탭에서 폴더당 미리보기 개수.",
+            "Number of previews per folder in the Delete folders tab."))
+        form.addRow(L("폴더당 미리보기 상한:", "Previews per folder:"), self.sp_pv)
 
-        note = QLabel("변경 사항은 다음 스캔/분석부터 적용됩니다.")
+        note = QLabel(L("변경 사항은 다음 스캔/분석부터 적용됩니다.",
+            "Changes apply from the next scan or analysis."))
         note.setObjectName("muted")
         form.addRow(note)
 
@@ -2379,19 +2513,35 @@ class SettingsDialog(QDialog):
             s.setValue("preview_per_folder", self.sp_pv.value())
         except Exception:
             pass
+        self.new_lang = self.cmb_lang.currentData()
         self.accept()
 
 
 # GitHub 저장소 주소 (버그 신고 = Issues)
 REPO_URL = "https://github.com/system07uk/photo-culler"
 
-ABOUT_TEXT = f"""<b>Photo Culler v{APP_VERSION}</b><br>
+
+def about_text():
+    head = L(f"""<b>Photo Culler v{APP_VERSION}</b><br>
 디지털 카메라 · 스마트폰 사진 정리 도구<br>
 MIT 라이선스 오픈소스<br><br>
 홈페이지·버그 신고: <a href="{REPO_URL}">{REPO_URL}</a><br>
 (버그 신고 시 아래 오류 로그를 함께 첨부해 주세요)<br>
 오류 로그: {LOG_FILE}<br><br>
-<b>사용한 오픈소스 라이브러리</b><br>
+<b>사용한 오픈소스 라이브러리</b><br>""",
+             f"""<b>Photo Culler v{APP_VERSION}</b><br>
+A tool for tidying up photos from cameras and phones<br>
+Open source, MIT License<br><br>
+Home page and bug reports: <a href="{REPO_URL}">{REPO_URL}</a><br>
+(Please attach the error log below to a bug report)<br>
+Error log: {LOG_FILE}<br><br>
+<b>Open-source libraries used</b><br>""")
+    tail = L("각 라이브러리의 라이선스 전문은 해당 프로젝트 홈페이지를 참고하세요.",
+             "For the full license text of each library, see its project page.")
+    return head + _ABOUT_LIBS + tail
+
+
+_ABOUT_LIBS = """
 · Qt / PySide6 — LGPLv3<br>
 · Pillow — MIT-CMU<br>
 · rawpy — MIT · LibRaw — LGPL-2.1/CDDL-1.0<br>
@@ -2399,7 +2549,9 @@ MIT 라이선스 오픈소스<br><br>
 · send2trash — BSD-2<br>
 · ExifRead — BSD-3<br>
 · imageio-ffmpeg — BSD-2 · FFmpeg — LGPL-2.1+<br><br>
-각 라이브러리의 라이선스 전문은 해당 프로젝트 홈페이지를 참고하세요."""
+"""
+
+_WINDOWS = []   # 언어를 바꿔 새로 만든 창을 붙잡아 둔다 (참조가 없으면 사라짐)
 
 
 class MainWindow(QMainWindow):
@@ -2410,9 +2562,9 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(760, 520)
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(True)
-        self.tabs.addTab(CullTab(), "중복 컬링 (RAW+JPG)")
-        self.tabs.addTab(FolderDeleteTab(), "폴더 통째 삭제")
-        self.tabs.addTab(DateTab(), "촬영일 정리")
+        self.tabs.addTab(CullTab(), L("중복 컬링 (RAW+JPG)", "Duplicates (RAW+JPG)"))
+        self.tabs.addTab(FolderDeleteTab(), L("폴더 통째 삭제", "Delete folders"))
+        self.tabs.addTab(DateTab(), L("촬영일 정리", "Sort by date"))
         self.setCentralWidget(self.tabs)
 
         # 탭 간 폴더 선택 동기화 — 한 탭에서 고르면 나머지 탭에도 반영
@@ -2423,13 +2575,13 @@ class MainWindow(QMainWindow):
         ch = QHBoxLayout(corner)
         ch.setContentsMargins(0, 0, 4, 0)
         ch.setSpacing(2)
-        btn_help = QPushButton("? 도움말")
+        btn_help = QPushButton(L("? 도움말", "? Help"))
         btn_help.setFlat(True)
         btn_help.clicked.connect(self.show_help)
-        btn_settings = QPushButton("⚙ 설정")
+        btn_settings = QPushButton(L("⚙ 설정", "⚙ Settings"))
         btn_settings.setFlat(True)
         btn_settings.clicked.connect(self.show_settings)
-        btn_about = QPushButton("ℹ 정보")
+        btn_about = QPushButton(L("ℹ 정보", "ℹ About"))
         btn_about.setFlat(True)
         btn_about.clicked.connect(self.show_about)
         ch.addWidget(btn_help)
@@ -2441,15 +2593,16 @@ class MainWindow(QMainWindow):
         if Image is None:
             missing.append("pillow")
         if rawpy is None:
-            missing.append("rawpy (RAW 썸네일)")
+            missing.append(L("rawpy (RAW 썸네일)", "rawpy (RAW thumbnails)"))
         if not HEIF_OK:
-            missing.append("pillow-heif (HEIC 썸네일)")
+            missing.append(L("pillow-heif (HEIC 썸네일)", "pillow-heif (HEIC thumbnails)"))
         if not video_backend_ok():
-            missing.append("imageio-ffmpeg (동영상 썸네일)")
+            missing.append(L("imageio-ffmpeg (동영상 썸네일)",
+                "imageio-ffmpeg (video thumbnails)"))
         if send2trash is None:
-            missing.append("send2trash (휴지통)")
+            missing.append(L("send2trash (휴지통)", "send2trash (Recycle Bin)"))
         if missing:
-            self.statusBar().showMessage("미설치: " + ", ".join(missing))
+            self.statusBar().showMessage(L("미설치: ", "Not installed: ") + ", ".join(missing))
 
     def _sync_folder(self, path, source):
         """한 탭에서 폴더를 선택하면 다른 탭에도 같은 폴더를 반영."""
@@ -2460,21 +2613,51 @@ class MainWindow(QMainWindow):
 
     def show_help(self):
         """동봉된 HTML 메뉴얼을 기본 브라우저로 연다."""
-        p = resource_path("사용자_메뉴얼.html")
-        if os.path.exists(p):
+        p = manual_file()
+        if p:
             import webbrowser
             webbrowser.open("file:///" + p.replace(os.sep, "/"))
         else:
             QMessageBox.information(
-                self, "도움말",
-                f"사용자_메뉴얼.html 파일을 찾을 수 없습니다.\n"
-                f"온라인 도움말: {REPO_URL}")
+                self, L("도움말", "Help"),
+                L(f"메뉴얼 파일을 찾을 수 없습니다.\n온라인 도움말: {REPO_URL}",
+                  f"The manual file was not found.\nOnline help: {REPO_URL}"))
 
     def show_settings(self):
-        SettingsDialog(self).exec()
+        dlg = SettingsDialog(self)
+        if dlg.exec() and dlg.new_lang != LANG:
+            self.change_language(dlg.new_lang)
+
+    def change_language(self, code):
+        """화면 언어를 바꾼다 — 창을 새 언어로 다시 만든다 (되돌리기 기록은 넘겨줌)."""
+        if code == LANG:
+            return
+        tabs = [self.tabs.widget(i) for i in range(self.tabs.count())]
+        if any(getattr(t, "_busy", False) for t in tabs):
+            QMessageBox.information(
+                self, L("안내", "Notice"),
+                L("진행 중인 작업이 끝난 뒤에 언어를 바꿔 주세요.",
+                  "Please change the language after the current task has finished."))
+            return
+        set_language(code)
+        new = MainWindow()
+        new.restoreGeometry(self.saveGeometry())
+        new.tabs.setCurrentIndex(self.tabs.currentIndex())
+        for old_tab, new_tab in zip(tabs, [new.tabs.widget(i)
+                                           for i in range(new.tabs.count())]):
+            folder = getattr(old_tab, "folder", "") or getattr(old_tab, "root", "")
+            if folder and os.path.isdir(folder):
+                new_tab.set_folder(folder)
+            if getattr(old_tab, "undo_stack", None):
+                new_tab.undo_stack = old_tab.undo_stack
+                new_tab.btn_undo.setEnabled(True)
+        _WINDOWS[:] = [new]
+        new.show()
+        self.close()
+        self.deleteLater()
 
     def show_about(self):
-        QMessageBox.about(self, "Photo Culler 정보", ABOUT_TEXT)
+        QMessageBox.about(self, L("Photo Culler 정보", "About Photo Culler"), about_text())
 
     def closeEvent(self, e):
         for i in range(self.tabs.count()):
@@ -2644,6 +2827,7 @@ def main():
     app = QApplication(sys.argv)
     app.setOrganizationName("PhotoCuller")
     app.setApplicationName("PhotoCuller")
+    set_language(load_language(), save=False)
     install_excepthook()
     icon_file = resource_path("icon.png")
     if os.path.exists(icon_file):

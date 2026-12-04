@@ -4,7 +4,7 @@
 
 A Windows desktop tool for tidying up photos from digital cameras and phones. It handles three chores that come back after every shoot, in one window: removing the JPGs left over from RAW+JPG shooting, sorting files into folders by capture date, and deleting folders of rejects in one go.
 
-![Duplicate culling tab](docs/screenshots/cull.png)
+![Duplicate culling tab](docs/screenshots/cull-en.png)
 
 ## What it does
 
@@ -18,7 +18,7 @@ A Windows desktop tool for tidying up photos from digital cameras and phones. It
 
 | Delete whole folders | Sort by capture date |
 |---|---|
-| ![Folder delete tab](docs/screenshots/folders.png) | ![Capture date tab](docs/screenshots/date.png) |
+| ![Folder delete tab](docs/screenshots/folders-en.png) | ![Capture date tab](docs/screenshots/date-en.png) |
 
 The screenshots use made-up sample images.
 
@@ -41,7 +41,7 @@ Get `PhotoCuller.exe` from the [Releases](../../releases) page and run it. No in
 
 - Requires **Windows**.
 - The exe is not code-signed, so Windows SmartScreen may warn on first run ("More info" → "Run anyway").
-- **The user interface, messages and manual are in Korean.** There is no English UI yet.
+- **English and Korean interface** (from v1.2.0). On first start it follows the Windows display language; switch any time in **⚙ Settings → 언어 / Language**. The manual behind the **? Help** button comes in both languages too ([User_Manual.md](User_Manual.md)).
 - It is a personal tool. Try it on a copy of your photos first.
 
 To run from source:
@@ -59,6 +59,10 @@ build.bat
 ```
 
 ## Changes
+
+### v1.2.0 (2026-12-04)
+
+- **English interface.** Menus, messages and the manual are available in English and Korean. The language follows Windows on first start and can be switched in ⚙ Settings without restarting.
 
 ### v1.1.1 (2026-11-30)
 
@@ -165,7 +169,15 @@ build.bat
 
 프로그램 우측 상단 **[? 도움말]** 버튼을 누르면 상세 메뉴얼이 열립니다. ([사용자_메뉴얼.md](사용자_메뉴얼.md)와 동일 내용)
 
+### 화면 언어
+
+화면은 **한국어와 영어** 두 가지입니다(v1.2.0부터). 처음 켤 때는 Windows 표시 언어를 따르고, **[⚙ 설정] → 언어 / Language** 에서 언제든 바꿀 수 있습니다. 다시 켤 필요 없이 바로 바뀝니다.
+
 ## 변경 내역
+
+### v1.2.0 (2026-12-04)
+
+- **영문 화면 추가.** 메뉴·안내 문구·메뉴얼을 한국어와 영어로 볼 수 있습니다. 처음 켤 때는 Windows 언어를 따르고, ⚙ 설정에서 다시 켜지 않고 바꿀 수 있습니다.
 
 ### v1.1.1 (2026-11-30)
 

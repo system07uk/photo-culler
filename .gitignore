@@ -5,6 +5,7 @@ build/
 
 # 생성 파일 (make_manual.py가 빌드 때 재생성)
 사용자_메뉴얼.html
+User_Manual.html
 
 # Python
 __pycache__/

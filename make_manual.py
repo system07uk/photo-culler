@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""사용자_메뉴얼.md → 사용자_메뉴얼.html 변환 (exe에 동봉용).
+"""메뉴얼 md → html 변환 (exe에 동봉용). 한국어·영어 두 벌을 만든다.
 
 build.bat에서 자동 실행됩니다. 수동 실행:
   python make_manual.py
@@ -10,16 +10,19 @@ import sys
 
 import markdown
 
-SRC = "사용자_메뉴얼.md"
-DST = "사용자_메뉴얼.html"
+# (원본 md, 결과 html, 언어 코드, 제목) — 한국어·영어 두 벌
+MANUALS = [
+    ("사용자_메뉴얼.md", "사용자_메뉴얼.html", "ko", "Photo Culler 사용자 메뉴얼"),
+    ("User_Manual.md", "User_Manual.html", "en", "Photo Culler User Manual"),
+]
 
 # 프로그램 다크 테마와 어울리는 간단한 스타일
 TEMPLATE = """<!DOCTYPE html>
-<html lang="ko">
+<html lang="{lang}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Photo Culler 사용자 메뉴얼</title>
+<title>{title}</title>
 <style>
   body {{ max-width: 860px; margin: 0 auto; padding: 24px 16px;
          font-family: 'Segoe UI', 'Malgun Gothic', sans-serif;
@@ -60,17 +63,25 @@ TEMPLATE = """<!DOCTYPE html>
 
 def main():
     here = os.path.dirname(os.path.abspath(__file__))
-    src = os.path.join(here, SRC)
-    dst = os.path.join(here, DST)
-    if not os.path.exists(src):
-        print(f"[오류] {SRC} 를 찾을 수 없습니다.")
+    failed = False
+    for src_name, dst_name, lang, title in MANUALS:
+        src = os.path.join(here, src_name)
+        dst = os.path.join(here, dst_name)
+        if not os.path.exists(src):
+            print(f"[오류] {src_name} 를 찾을 수 없습니다.")
+            failed = True
+            continue
+        with open(src, encoding="utf-8") as f:
+            md = f.read()
+        # 메뉴얼끼리의 .md 링크는 exe 안에서도 열리도록 .html 로 바꾼다
+        for s, d, _, _ in MANUALS:
+            md = md.replace(f"]({s})", f"]({d})")
+        body = markdown.markdown(md, extensions=["tables", "fenced_code", "toc"])
+        with open(dst, "w", encoding="utf-8") as f:
+            f.write(TEMPLATE.format(body=body, lang=lang, title=title))
+        print(f"생성 완료: {dst}")
+    if failed:
         sys.exit(1)
-    with open(src, encoding="utf-8") as f:
-        md = f.read()
-    body = markdown.markdown(md, extensions=["tables", "fenced_code", "toc"])
-    with open(dst, "w", encoding="utf-8") as f:
-        f.write(TEMPLATE.format(body=body))
-    print(f"생성 완료: {dst}")
 
 
 if __name__ == "__main__":

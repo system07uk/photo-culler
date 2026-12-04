@@ -77,8 +77,11 @@ if exist "make_manual.py" "%PY%" make_manual.py
 if exist "사용자_메뉴얼.html" (
     set "HELP_OPTS=--add-data 사용자_메뉴얼.html;."
 ) else (
-    echo [경고] 사용자_메뉴얼.html 이 없어 도움말 없이 빌드합니다.
+    echo [경고] 사용자_메뉴얼.html 이 없어 한국어 도움말 없이 빌드합니다.
 )
+REM   영문 메뉴얼 (화면 언어가 English 일 때 열림)
+if exist "User_Manual.html" set "HELP_OPTS=%HELP_OPTS% --add-data User_Manual.html;."
+if not exist "User_Manual.html" echo [경고] User_Manual.html 이 없어 영문 도움말 없이 빌드합니다.
 
 REM --- 빌드 실행 ---
 echo [정보] 빌드 중... (수 분 걸릴 수 있습니다)
