@@ -60,6 +60,10 @@ build.bat
 
 ## Changes
 
+### v1.2.1 (2026-12-07)
+
+- New program icon: a gold frame on a transparent background with a landscape pictogram, and five dots for a photo rating.
+
 ### v1.2.0 (2026-12-04)
 
 - **English interface.** Menus, messages and the manual are available in English and Korean. The language follows Windows on first start and can be switched in ⚙ Settings without restarting.
@@ -174,6 +178,10 @@ build.bat
 화면은 **한국어와 영어** 두 가지입니다(v1.2.0부터). 처음 켤 때는 Windows 표시 언어를 따르고, **[⚙ 설정] → 언어 / Language** 에서 언제든 바꿀 수 있습니다. 다시 켤 필요 없이 바로 바뀝니다.
 
 ## 변경 내역
+
+### v1.2.1 (2026-12-07)
+
+- 프로그램 아이콘을 바꿨습니다. 투명 배경의 금색 테두리 안에 풍경 픽토그램과, 사진 별점을 뜻하는 점 5개를 넣었습니다.
 
 ### v1.2.0 (2026-12-04)
 

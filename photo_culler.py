@@ -24,7 +24,7 @@ from io import BytesIO
 from datetime import datetime, timedelta, timezone
 from collections import defaultdict
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.1"
 
 # 오류 로그 파일 (예기치 않은 오류를 기록 — 버그 신고에 활용)
 LOG_DIR = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"),
