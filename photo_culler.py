@@ -15,6 +15,7 @@ exe 빌드:
 """
 
 import sys
+import errno
 import os
 import shutil
 import struct
@@ -24,7 +25,7 @@ from io import BytesIO
 from datetime import datetime, timedelta, timezone
 from collections import defaultdict
 
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.2.2"
 
 # 오류 로그 파일 (예기치 않은 오류를 기록 — 버그 신고에 활용)
 LOG_DIR = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"),
@@ -67,6 +68,8 @@ VIDEO_EXTS = {
     "avi", "mpg", "mpeg", "wmv",    # 구형 / 기타
     "mkv", "webm", "insv",          # 기타 / Insta360
 }
+# 사진 옆에 같은 이름으로 생기는 보정 정보·부속 파일 — 사진과 함께 옮긴다
+SIDECAR_EXTS = {"xmp", "aae", "thm", "wav", "dop", "pp3"}
 MP4_LIKE = {"mp4", "mov", "m4v", "3gp", "3g2"}  # 생성시각(mvhd) 파싱 가능 컨테이너
 THUMB_PX = 200  # 썸네일 한 변 크기
 MAX_THUMBS = 2000        # 한 번에 표시할 썸네일 상한 (메모리/속도 보호)
@@ -117,7 +120,7 @@ from PySide6.QtWidgets import (
     QScrollArea, QFrame, QLayout, QSizePolicy, QMenu,
 )
 from PySide6.QtCore import (Qt, QThread, Signal, QSize, QRect, QPoint, QSettings,
-                            QLocale)
+                            QLocale, QTimer)
 from PySide6.QtGui import QPixmap, QColor, QFont, QPalette, QIcon
 
 
@@ -314,7 +317,11 @@ def scan_groups(root, recursive=True, progress=None, should_stop=None):
 
 
 def cull_candidates(groups):
-    """RAW 짝이 있는 '일반 이미지'를 삭제 후보로. [(삭제대상경로, [짝RAW들])]"""
+    """RAW 짝이 있는 '일반 이미지'를 삭제 후보로. [(삭제대상경로, [짝RAW들])]
+
+    같은 폴더·같은 이름이면 짝이다. 촬영 시각은 일부러 비교하지 않는다 —
+    보정 프로그램에서 나중에 만든 JPG도 그 RAW에서 다시 만들 수 있기 때문.
+    """
     cands = []
     for key, g in groups.items():
         if not g["raw"]:
@@ -388,12 +395,107 @@ def _mp4_creation_date(path):
         return None
 
 
+class CloudFileError(OSError):
+    """아직 내려받지 않은 온라인 전용 파일 — 열면 통째로 내려받아지므로 열지 않는다."""
+
+
+def _parse_exif_date(value):
+    """'2025:06:30 10:20:30' → datetime. 비었거나 말이 안 되는 값이면 None."""
+    if isinstance(value, bytes):
+        value = value.decode("ascii", "ignore")
+    try:
+        dt = datetime.strptime(str(value).strip(" \0")[:19], "%Y:%m:%d %H:%M:%S")
+    except ValueError:
+        return None
+    return dt if 1900 <= dt.year <= 2100 else None
+
+
+def _exif_dates(f):
+    """(촬영 시각, 파일 기록 시각) — 각각 없으면 None."""
+    if exifread is None:
+        return None, None
+    try:
+        tags = exifread.process_file(f, stop_tag="EXIF DateTimeOriginal",
+                                     details=False)
+    except Exception:
+        return None, None
+    return (_parse_exif_date(tags.get("EXIF DateTimeOriginal", "")),
+            _parse_exif_date(tags.get("Image DateTime", "")))
+
+
+def _tiff_ascii(data, want):
+    """TIFF 형식 조각의 첫 목록에서 문자열 태그 하나를 읽는다 (CR3의 CMT 상자용)."""
+    end = {b"II": "<", b"MM": ">"}.get(data[:2])
+    if not end or len(data) < 8:
+        return None
+    off = struct.unpack(end + "I", data[4:8])[0]
+    count = struct.unpack(end + "H", data[off:off + 2])[0]
+    for i in range(count):
+        e = data[off + 2 + 12 * i:off + 14 + 12 * i]
+        tag, typ, n, val = struct.unpack(end + "HHII", e)
+        if tag == want and typ == 2 and n > 4:
+            return data[val:val + n]
+    return None
+
+
+def _cr3_date(path):
+    """Canon CR3: moov/uuid/CMT2 상자에 EXIF 촬영 시각이 있다."""
+    total = os.path.getsize(path)
+    with open(path, "rb") as f:
+        for typ, ps, pe in _iter_boxes(f, 0, total):
+            if typ != b"moov":
+                continue
+            for typ2, ps2, pe2 in _iter_boxes(f, ps, pe):
+                if typ2 != b"uuid":
+                    continue
+                for typ3, ps3, pe3 in _iter_boxes(f, ps2 + 16, pe2):
+                    if typ3 == b"CMT2":
+                        f.seek(ps3)
+                        return _parse_exif_date(
+                            _tiff_ascii(f.read(min(pe3 - ps3, 1 << 20)), 0x9003) or "")
+            return None
+    return None
+
+
+def _raf_date(path):
+    """Fujifilm RAF: 머리말이 가리키는 내장 JPEG의 EXIF를 읽는다."""
+    with open(path, "rb") as f:
+        head = f.read(92)
+        if not head.startswith(b"FUJIFILMCCD-RAW") or len(head) < 92:
+            return None
+        off, size = struct.unpack(">II", head[84:92])
+        f.seek(off)
+        return _exif_dates(BytesIO(f.read(min(size, 1 << 20))))[0]
+
+
+def _pillow_date(path):
+    """HEIF 등 ExifRead가 못 여는 일반 이미지."""
+    if Image is None:
+        return None
+    with Image.open(path) as im:
+        return _parse_exif_date(im.getexif().get_ifd(0x8769).get(0x9003, ""))
+
+
+def _rawpy_date(path):
+    """그 밖의 RAW: 내장 미리보기 JPEG의 EXIF."""
+    if rawpy is None:
+        return None
+    with open(path, "rb") as fh, rawpy.imread(fh) as raw:
+        thumb = raw.extract_thumb()
+        if thumb.format != rawpy.ThumbFormat.JPEG:
+            return None
+        return _exif_dates(BytesIO(thumb.data))[0]
+
+
 def capture_date_ex(path):
     """(촬영일, 신뢰여부). 사진은 EXIF, 동영상은 컨테이너 생성시각.
 
-    신뢰여부 False = 촬영일 정보가 없어 '파일 수정시각'으로 대체된 것
+    신뢰여부 False = 촬영일 정보가 없어 '수정 시각'으로 대체된 것
     (다른 드라이브에서 복사한 파일은 수정시각이 복사한 날일 수 있음).
+    온라인 전용 파일이면 열지 않고 CloudFileError.
     """
+    if is_cloud_placeholder(path):
+        raise CloudFileError(CLOUD_ERRS[0] if LANG != "en" else CLOUD_ERRS[1])
     ext = os.path.splitext(path)[1].lower().lstrip(".")
     if ext in VIDEO_EXTS:
         if ext in MP4_LIKE:
@@ -401,19 +503,23 @@ def capture_date_ex(path):
             if d:
                 return d, True
         return datetime.fromtimestamp(os.path.getmtime(path)), False
-    if exifread is not None:
-        try:
-            with open(path, "rb") as f:
-                tags = exifread.process_file(
-                    f, stop_tag="EXIF DateTimeOriginal", details=False
-                )
-            v = tags.get("EXIF DateTimeOriginal") or tags.get("Image DateTime")
-            if v:
-                s = str(v).strip()[:19]
-                return datetime.strptime(s, "%Y:%m:%d %H:%M:%S"), True
-        except Exception:
-            pass
-    return datetime.fromtimestamp(os.path.getmtime(path)), False
+    with open(path, "rb") as f:
+        shot, written = _exif_dates(f)
+    if shot is None:
+        readers = ([_cr3_date] if ext == "cr3" else [_raf_date] if ext == "raf"
+                   else [])
+        readers.append(_rawpy_date if ext in RAW_EXTS else _pillow_date)
+        for reader in readers:
+            try:
+                shot = reader(path)
+            except Exception:
+                shot = None
+            if shot:
+                break
+    if shot:
+        return shot, True
+    # 'Image DateTime'은 편집·저장한 시각일 때가 많아 촬영일로 믿지 않는다
+    return written or datetime.fromtimestamp(os.path.getmtime(path)), False
 
 
 def capture_date(path):
@@ -537,7 +643,7 @@ _NO_WINDOW = (subprocess.CREATE_NO_WINDOW
               if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW") else 0)
 
 
-def _video_thumb_ffmpeg(path, target=THUMB_PX):
+def _video_thumb_ffmpeg(path, target=THUMB_PX, on_proc=None):
     """ffmpeg로 동영상 한 프레임을 추출(한글 경로 안전). 실패 시 None."""
     exe = _ffmpeg_exe()
     if not exe:
@@ -548,9 +654,19 @@ def _video_thumb_ffmpeg(path, target=THUMB_PX):
                "-frames:v", "1", "-vf", f"scale='min({target},iw)':-2",
                "-f", "image2pipe", "-vcodec", "mjpeg", "-"]
         try:
-            return subprocess.run(cmd, capture_output=True, timeout=20,
-                                  creationflags=_NO_WINDOW).stdout
+            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL,
+                                    creationflags=_NO_WINDOW)
+        except OSError:
+            return b""
+        if on_proc:
+            on_proc(proc)
+        try:
+            return proc.communicate(timeout=20)[0]
         except Exception:
+            proc.kill()
+            proc.communicate()
             return b""
 
     try:
@@ -605,14 +721,24 @@ def is_cloud_placeholder(path):
     return bool(attrs & (0x1000 | 0x40000 | 0x400000))
 
 
-def load_thumb_bytes(path, target=THUMB_PX):
-    """(jpeg_bytes, None) 또는 실패 시 (None, 오류문자열)을 반환."""
+def _cloud_message():
+    return L(f"{CLOUD_ERRS[0]} — 내려받은 뒤 다시 분석하세요",
+             f"{CLOUD_ERRS[1]} — download it, then analyze again")
+
+
+def load_thumb_bytes(path, target=THUMB_PX, on_proc=None):
+    """(jpeg_bytes, None) 또는 실패 시 (None, 오류문자열)을 반환.
+
+    on_proc(프로세스): 동영상용 ffmpeg를 시작할 때 불린다 (중단할 수 있도록).
+    """
+    if is_cloud_placeholder(path):      # 열면 통째로 내려받아지므로 먼저 확인
+        return None, _cloud_message()
     if Image is None:
         return None, L("Pillow 미설치", "Pillow is not installed")
     ext = os.path.splitext(path)[1].lower().lstrip(".")
     try:
         if ext in VIDEO_EXTS:
-            data = _video_thumb_ffmpeg(path) or _video_thumb_cv2(path)
+            data = _video_thumb_ffmpeg(path, on_proc=on_proc) or _video_thumb_cv2(path)
             if data:
                 return data, None
             return _video_placeholder_bytes(ext), None   # 백엔드 없으면 재생 타일
@@ -641,9 +767,6 @@ def load_thumb_bytes(path, target=THUMB_PX):
         im.save(buf, "JPEG", quality=85)
         return buf.getvalue(), None
     except Exception as e:
-        if is_cloud_placeholder(path):
-            return None, L(f"{CLOUD_ERRS[0]} — 내려받은 뒤 다시 분석하세요",
-                           f"{CLOUD_ERRS[1]} — download it, then analyze again")
         return None, f"{type(e).__name__}: {e}"
 
 
@@ -700,17 +823,568 @@ def human_size(n):
         n /= 1024
 
 
-def unique_path(path):
-    """이미 존재하는 경로면 'IMG_1234 (2).jpg' 식으로 빈 이름을 찾는다."""
-    if not os.path.exists(path):
-        return path
-    base, ext = os.path.splitext(path)
-    n = 2
-    while True:
-        cand = f"{base} ({n}){ext}"
-        if not os.path.exists(cand):
-            return cand
-        n += 1
+# ============================================================================
+#  삭제 — 휴지통이 있는 곳인지 확인하고 보낸다
+# ============================================================================
+def can_recycle(path):
+    """이 경로의 파일을 휴지통으로 보낼 수 있는가.
+
+    네트워크 폴더·USB 메모리·SD 카드에는 휴지통이 없어서, 휴지통으로 보내라고
+    해도 Windows가 경고 없이 영구 삭제한다. 내장/외장 하드(고정 디스크)만 True.
+    """
+    if os.name != "nt":
+        return send2trash is not None
+    import ctypes
+    try:    # 정션·네트워크 드라이브 문자는 실제 위치로 풀어서 판단
+        real = os.path.realpath(os.path.dirname(os.path.abspath(path)))
+    except OSError:
+        real = os.path.abspath(path)
+    if real.startswith("\\\\?\\") and not real.startswith("\\\\?\\UNC\\"):
+        real = real[4:]
+    if real.startswith("\\\\"):
+        return False
+    drive = os.path.splitdrive(real)[0]
+    if not drive:
+        return False
+    return ctypes.windll.kernel32.GetDriveTypeW(drive + "\\") == 3   # DRIVE_FIXED
+
+
+def _shell_recycle(path):
+    """Windows 휴지통으로 보낸다. 휴지통에 넣을 수 없으면 지우지 않고 OSError.
+
+    휴지통이 꺼져 있거나, 용량을 넘거나, 경로가 너무 길면 Windows는 묻지 않고
+    영구 삭제한다 (Send2Trash도 같다). IFileOperation은 지우기 직전에 휴지통으로
+    가는지를 알려주므로, 아니라면 그 자리에서 중단시킨다.
+    """
+    if os.name != "nt":
+        send2trash(path)
+        return
+    import ctypes
+    from ctypes import POINTER, WINFUNCTYPE, byref, c_long, c_void_p, c_wchar_p
+    U = ctypes.c_uint32
+    E_ABORT, E_NOINTERFACE = (c_long(x).value for x in (0x80004004, 0x80004002))
+    path = os.path.abspath(path)
+    if not os.path.lexists(path):
+        raise FileNotFoundError(2, L("파일이 없습니다", "File not found"), path)
+    ole32, shell32 = ctypes.oledll.ole32, ctypes.oledll.shell32
+
+    def guid(text):
+        g = (ctypes.c_ubyte * 16)()
+        ole32.CLSIDFromString(c_wchar_p(text), byref(g))
+        return g
+
+    def call(obj, index, *args, types=()):
+        table = ctypes.cast(obj, POINTER(POINTER(c_void_p)))[0]
+        return WINFUNCTYPE(c_long, c_void_p, *types)(table[index])(obj, *args)
+
+    # 진행 상황을 전달받는 객체 (IFileOperationProgressSink)
+    known = [bytes(guid("{00000000-0000-0000-C000-000000000046}")),
+             bytes(guid("{04b0f1a7-9490-44bc-96e1-4296a31252e2}"))]
+
+    def handler(index):
+        def run(this, *a):
+            if index == 0:                              # QueryInterface
+                ok = ctypes.string_at(a[0], 16) in known
+                ctypes.cast(a[1], POINTER(c_void_p))[0] = this if ok else None
+                return 0 if ok else E_NOINTERFACE
+            if index in (1, 2):                         # AddRef / Release
+                return 1
+            if index == 11 and not a[0] & 0x80:         # PreDeleteItem
+                return E_ABORT                          # 휴지통으로 가지 않음
+            return 0
+        return run
+
+    P, S = c_void_p, c_wchar_p
+    args = [(P, P), (), (), (), (c_long,), (U, P, S), (U, P, S, c_long, P),
+            (U, P, P, S), (U, P, P, S, c_long, P), (U, P, P, S),
+            (U, P, P, S, c_long, P), (U, P), (U, P, c_long, P), (U, P, S),
+            (U, P, S, S, U, c_long, P), (U, U), (), (), ()]
+    funcs = [WINFUNCTYPE(c_long, P, *t)(handler(i)) for i, t in enumerate(args)]
+    table = (P * len(funcs))(*[ctypes.cast(f, P) for f in funcs])
+    sink = P(ctypes.addressof(table))
+
+    started = ctypes.windll.ole32.CoInitializeEx(None, 2) in (0, 1)
+    op, item, rc = P(), P(), 0
+    try:
+        ole32.CoCreateInstance(
+            byref(guid("{3ad05575-8857-4850-9277-11b85bdb8e09}")), None, 1,
+            byref(guid("{947aab5f-0a5c-4c13-b4d6-4bf7836fc9f8}")), byref(op))
+        # SILENT | NOCONFIRMATION | ALLOWUNDO | NOERRORUI
+        # | FOFX_RECYCLEONDELETE | FOFX_EARLYFAILURE
+        call(op, 5, 0x0004 | 0x0010 | 0x0040 | 0x0400 | 0x80000 | 0x100000,
+             types=(U,))
+        shell32.SHCreateItemFromParsingName(
+            S(path), None, byref(guid("{43826d1e-e718-42ee-bc55-a1e261c37bfe}")),
+            byref(item))
+        rc = call(op, 18, item, byref(sink), types=(P, P))      # DeleteItem
+        if rc >= 0:
+            rc = call(op, 21)                                   # PerformOperations
+    finally:
+        for obj in (item, op):
+            if obj:
+                call(obj, 2)
+        if started:
+            ctypes.windll.ole32.CoUninitialize()
+    if rc == E_ABORT:
+        raise OSError(L("휴지통에 넣을 수 없어 지우지 않았습니다 (휴지통 꺼짐·용량 초과·너무 긴 경로)",
+                        "Not deleted: it does not fit in the Recycle Bin "
+                        "(bin turned off, too large, or path too long)"))
+    if rc < 0 or os.path.lexists(path):
+        raise OSError(L(f"휴지통으로 보내지 못했습니다 (코드 {rc & 0xffffffff:#x})",
+                        f"Could not be sent to the Recycle Bin (code {rc & 0xffffffff:#x})"))
+
+
+def recycle(path):
+    """휴지통으로 보낸다. 휴지통이 없는 곳이면 지우지 않고 OSError."""
+    if not can_recycle(path):
+        raise OSError(L("휴지통이 없는 위치라 지우지 않았습니다",
+                        "Not deleted: this location has no Recycle Bin"))
+    _shell_recycle(os.path.abspath(path))
+
+
+def delete_item(path, permanent=False):
+    """휴지통으로 보내거나, 사용자가 따로 동의한 경우에만 영구 삭제."""
+    if not permanent:
+        recycle(path)
+    elif os.path.isdir(path) and not os.path.islink(path):
+        try:
+            shutil.rmtree(path)
+        except OSError as e:
+            raise OSError(L(f"{e} — 폴더 안의 일부 파일은 이미 지워졌을 수 있습니다",
+                            f"{e} — some files in the folder may already be deleted")) from e
+    else:
+        os.remove(path)
+
+
+# ============================================================================
+#  촬영일 폴더로 이동 — 짝(RAW+JPG+보정 정보)을 한 묶음으로 다룬다
+# ============================================================================
+def _norm(path):
+    return os.path.normcase(os.path.abspath(path))
+
+
+def _ext(path):
+    return os.path.splitext(path)[1].lower().lstrip(".")
+
+
+def safe_move(src, dst):
+    """파일 하나를 옮긴다. 실패하면 원래 상태 그대로 두고 예외를 낸다.
+
+    shutil.move는 사용 중인 파일을 만나면 복사본을 남긴 채 실패한다.
+    """
+    if os.path.lexists(dst):
+        raise FileExistsError(17, L("같은 이름의 파일이 있습니다",
+                                    "A file with the same name exists"), dst)
+    try:
+        os.rename(src, dst)
+    except OSError as e:
+        if getattr(e, "winerror", None) != 17 and e.errno != errno.EXDEV:
+            raise
+        # 정션 등으로 실제 드라이브가 다른 경우에만 복사 후 원본 삭제
+        try:
+            shutil.copy2(src, dst)
+            os.remove(src)
+        except BaseException:
+            if os.path.exists(src) and os.path.exists(dst):
+                os.remove(dst)
+            raise
+
+
+class MoveGroup:
+    """같은 폴더의 같은 이름 파일 묶음 (예: IMG_1.CR3 + IMG_1.JPG + IMG_1.xmp)."""
+
+    def __init__(self, src_dir, stem, dst_dir):
+        self.src_dir, self.stem, self.dst_dir = src_dir, stem, dst_dir
+        self.media = []         # 사진·동영상 경로
+        self.sidecars = []      # 함께 옮길 보정 정보 파일 경로
+        self.dt = None          # 믿을 수 있는 촬영일 (없으면 None)
+        self.action = "move"    # move | rename | overwrite | skip
+        self.overwrite = []     # 휴지통으로 보내기로 사용자가 허락한 기존 파일
+
+    @property
+    def files(self):
+        return self.media + self.sidecars
+
+    def target(self, path, n=0):
+        return os.path.join(self.dst_dir, numbered_name(path, self.stem, n))
+
+
+def pair_dates(plan, fmt):
+    """같은 폴더의 같은 이름 파일(한 번 찍은 RAW+JPG+동영상)을 같은 날짜로 맞춘다.
+
+    둘 다 믿을 수 있는 촬영일이 서로 다른 사진은 다른 사진이므로 그대로 둔다.
+    """
+    sets = defaultdict(list)
+    for e in plan:
+        sets[os.path.splitext(e[0])[0].lower()].append(e)
+    out = []
+    for full, folder, dt, reliable in plan:
+        same = sets[os.path.splitext(full)[0].lower()]
+        if len(same) > 1:
+            photos = [d for p, _f, d, ok in same if ok and _ext(p) in IMG_EXTS]
+            new = None
+            if not reliable:
+                new = (photos or [d for _p, _f, d, ok in same if ok]
+                       or [min(d for _p, _f, d, _ok in same)])[0]
+                reliable = any(ok for _p, _f, _d, ok in same)
+            elif photos and _ext(full) in VIDEO_EXTS:
+                # 라이브 포토: 사진은 찍은 곳의 시각, 동영상은 세계 표준시라
+                # 해외에서 찍으면 최대 하루 어긋난다
+                if abs((photos[0] - dt).total_seconds()) <= 86400:
+                    new = photos[0]
+            if new is not None:
+                dt, folder = new, date_folder_name(new, fmt)
+        out.append((full, folder, dt, reliable))
+    return out
+
+
+def build_move_groups(plan, root):
+    """이동 계획을 묶음 목록으로. 이미 제자리에 있는 파일은 뺀다."""
+    groups = {}
+    owner = {}      # (폴더, 이름) → (우선순위, 묶음 키): 보정 정보가 따라갈 파일
+    by_name = {}    # (폴더, 전체 파일명) → 묶음 키: IMG_1.CR3.xmp 형식용
+    dirs = {}
+    for src, folder, dt, reliable in plan:
+        d, name = os.path.split(os.path.abspath(src))
+        stem = os.path.splitext(name)[0]
+        dst_dir = os.path.join(root, *folder.split("/"))
+        nd = _norm(d)
+        dirs[nd] = d
+        key = (nd, stem.lower(), _norm(dst_dir))
+        ext = _ext(name)
+        rank = 0 if ext in RAW_EXTS else 1 if ext in REG_IMG_EXTS else 2
+        if rank < owner.get(key[:2], (9, None))[0]:
+            owner[key[:2]] = (rank, key)
+        by_name[(nd, name.lower())] = key
+        if key[2] == nd:
+            continue
+        g = groups.get(key)
+        if g is None:
+            g = groups[key] = MoveGroup(d, stem, dst_dir)
+        g.media.append(src)
+        if reliable and g.dt is None:
+            g.dt = dt
+    for nd, d in dirs.items():
+        try:
+            names = os.listdir(d)
+        except OSError:
+            continue
+        for name in names:
+            if _ext(name) not in SIDECAR_EXTS:
+                continue
+            base = os.path.splitext(name)[0].lower()
+            key = by_name.get((nd, base)) or owner.get((nd, base), (9, None))[1]
+            if key in groups:
+                groups[key].sidecars.append(os.path.join(d, name))
+    return list(groups.values())
+
+
+def is_same_shot(dt, folder, names, known=()):
+    """folder에 있는 names가 dt에 찍은 그 사진인가 (RAW와 JPG를 따로 모아 둔
+    경우 등). 확실할 때만 True. known = {경로: 이미 아는 촬영일}."""
+    imgs = [n for n in names if _ext(n) in IMG_EXTS]
+    if dt is None or not imgs:
+        return False
+    for n in imgs:
+        p = os.path.join(folder, n)
+        other = known[_norm(p)] if _norm(p) in known else None
+        if other is None:
+            try:
+                other, ok = capture_date_ex(p)
+            except (OSError, ValueError, OverflowError):
+                return False
+            if not ok:
+                return False
+        if abs((other - dt).total_seconds()) > 2:
+            return False
+    return True
+
+
+def numbered_name(path, stem, n):
+    """IMG_1.CR3.xmp, 'IMG_1', 2 → 'IMG_1 (2).CR3.xmp' (n이 0이면 그대로)."""
+    name = os.path.basename(path)
+    k = len(stem)
+    return name[:k] + (f" ({n})" if n else "") + name[k:]
+
+
+def move_set(pairs):
+    """여러 파일을 한꺼번에 옮긴다. 하나라도 실패하면 모두 제자리로 되돌린다.
+
+    (옮겨진 목록, 실패한 파일, 오류)를 돌려준다. 성공하면 오류는 None.
+    """
+    done, cur = [], None
+    try:
+        for cur, dst in pairs:
+            safe_move(cur, dst)
+            done.append((cur, dst))
+        return done, None, None
+    except Exception as e:
+        for src, dst in reversed(done[:]):
+            try:
+                safe_move(dst, src)
+                done.remove((src, dst))
+            except OSError:
+                pass                    # 못 되돌린 것은 이동 기록에 남긴다
+        return done, cur, e
+
+
+def resolve_move_conflicts(groups, ask):
+    """목적지에 같은 이름 파일이 이미 있으면 ask(src, dst, 개수, 덮어쓰기가능)로 묻는다.
+
+    덮어쓰면 남의 RAW·보정 정보와 짝이 되어 버리는 경우에는 덮어쓰기를 권하지
+    않고, '모두 적용'으로 덮어쓰기를 골랐더라도 번호를 붙인다. ask는 (선택, 모두적용여부)를 돌려준다. 사용자가 취소하면 None, 아니면 groups.
+    """
+    pending = {_norm(p) for g in groups for p in g.files}   # 곧 자리를 비울 파일
+    claimed = set()
+    policy = None
+    listing = {}
+
+    def can_overwrite(g, hits):
+        if not any(_ext(p) in IMG_EXTS for p in g.files):
+            return True
+        nd = _norm(g.dst_dir)
+        if nd not in listing:
+            by_stem = listing[nd] = defaultdict(list)
+            for fn in os.listdir(g.dst_dir):
+                if _ext(fn) in IMG_EXTS or _ext(fn) in SIDECAR_EXTS:
+                    by_stem[os.path.splitext(fn)[0].lower()].append(fn)
+        names = listing[nd][g.stem.lower()]
+        gone = {os.path.basename(t).lower() for _p, t in hits}
+        return (all(n.lower() in gone for n in names)
+                or is_same_shot(g.dt, g.dst_dir, names))
+
+    for g in groups:
+        targets = [(p, g.target(p)) for p in g.files]
+        keys = {_norm(t) for _p, t in targets}
+        if not keys & claimed:      # 함께 옮기는 다른 묶음과 겹치면 묻지 않고 번호
+            hits = [(p, t) for p, t in targets
+                    if os.path.exists(t) and _norm(t) not in pending]
+            if hits:
+                choice = policy
+                if choice in (None, "overwrite") and not can_overwrite(g, hits):
+                    choice = None if policy is None else "rename"
+                    over_ok = False
+                else:
+                    over_ok = True
+                if choice is None:
+                    choice, apply_all = ask(hits[0][0], hits[0][1],
+                                            len(g.files), over_ok)
+                    if choice == "cancel":
+                        return None
+                    if apply_all:
+                        policy = choice
+                    if choice == "overwrite" and not over_ok:
+                        choice = "rename"
+                g.action = choice
+                if choice == "overwrite":
+                    g.overwrite = [t for _p, t in hits]
+        if g.action != "skip":
+            claimed |= keys
+    return groups
+
+
+def run_move_groups(groups, progress, should_stop, fraction):
+    """묶음 단위로 옮긴다. 한 파일이라도 실패하면 그 묶음은 제자리로 되돌린다."""
+    res = {"moved": 0, "sidecars": 0, "skipped": 0, "failed": [], "moves": [],
+           "stopped": False,
+           # 되돌릴 때 쓰는 기록: 파일별 묶음 이름, 원래 자리에 남은 같은 이름 파일
+           "stems": {}, "stayed": set()}
+    last_n = {}     # (목적지, 이름) → 마지막에 붙인 번호 (처음부터 다시 세지 않게)
+    index = {}      # 목적지 폴더 → {이름(확장자 제외): {파일명}}
+    known = {}      # 이번에 옮긴 파일 → 촬영일
+    made = set()    # 이번에 옮겨 놓은 파일 (덮어쓰기 대상에서 제외)
+
+    def names_in(d):
+        nd = _norm(d)
+        if nd not in index:
+            idx = index[nd] = defaultdict(set)
+            try:
+                for fn in os.listdir(d):
+                    idx[os.path.splitext(fn)[0].lower()].add(fn)
+            except OSError:
+                pass
+        return index[nd]
+
+    def note(path, add):
+        nd = _norm(os.path.dirname(path))
+        if nd in index:
+            fn = os.path.basename(path)
+            s = index[nd][os.path.splitext(fn)[0].lower()]
+            (s.add if add else s.discard)(fn)
+
+    def is_free(g, files, n):
+        if any(os.path.lexists(g.target(p, n)) for p in files):
+            return False
+        if g.action == "overwrite" and n == 0:
+            return True         # 이름을 그대로 쓰기로 사용자가 골랐다
+        if not any(_ext(p) in IMG_EXTS for p in files):
+            return True
+        # 다른 사진과 이름이 같아지면 가짜 RAW+JPG 짝이 생긴다 → 번호를 붙인다
+        stem = g.stem.lower() + (f" ({n})" if n else "")
+        others = [x for x in names_in(g.dst_dir).get(stem, ())
+                  if _ext(x) in IMG_EXTS or _ext(x) in SIDECAR_EXTS]
+        return not others or is_same_shot(g.dt, g.dst_dir, others, known)
+
+    def move_group(g):
+        media = set(g.media)
+        files = []
+        for p in g.files:
+            if os.path.exists(p):
+                files.append(p)
+            elif p in media:
+                res["failed"].append(f"{os.path.basename(p)}: " + L(
+                    "파일이 없어졌습니다", "the file is no longer there"))
+        if not any(p in media for p in files):
+            return
+        if g.action == "skip":
+            res["skipped"] += sum(p in media for p in files)
+            return
+        cur = files[0]
+        try:
+            for cur in files:
+                os.rename(cur, cur)     # 사용 중이면 여기서 실패 (아직 바뀐 것 없음)
+            os.makedirs(g.dst_dir, exist_ok=True)
+            for cur in g.overwrite:
+                if os.path.exists(cur) and _norm(cur) not in made:
+                    recycle(cur)
+                    note(cur, False)
+        except Exception as e:
+            res["failed"].append(f"{os.path.basename(cur)}: {e}")
+            return
+        key = (_norm(g.dst_dir), g.stem.lower())
+        n = 0
+        if g.action == "rename" or not is_free(g, files, 0):
+            n = last_n.get(key, 1) + 1
+            while not is_free(g, files, n):
+                n += 1
+            last_n[key] = n
+        done, cur, err = move_set([(p, g.target(p, n)) for p in files])
+        if err is not None:
+            res["failed"].append(f"{os.path.basename(cur)}: {err}")
+        for src, dst in done:
+            note(src, False)
+            note(dst, True)
+            made.add(_norm(dst))
+            if g.dt is not None:
+                known[_norm(dst)] = g.dt
+            res["moves"].append((src, dst))
+            res["moved" if src in media else "sidecars"] += 1
+            res["stems"][src] = g.stem
+        if done:
+            res["stayed"].update(
+                _norm(os.path.join(g.src_dir, x))
+                for x in names_in(g.src_dir).get(g.stem.lower(), ()))
+
+    # 옮길 자리에 있는 파일도 곧 다른 곳으로 갈 예정이면 그 파일을 먼저 옮긴다
+    waiting = defaultdict(int)
+    for g in groups:
+        if g.action != "skip":
+            waiting[(_norm(g.src_dir), g.stem.lower())] += 1
+    todo, total, count = list(groups), len(groups), 0
+    force = False
+    while todo:
+        later = []
+        for g in todo:
+            if should_stop():
+                res["stopped"] = True
+                return res
+            here = (_norm(g.src_dir), g.stem.lower())
+            there = (_norm(g.dst_dir), g.stem.lower())
+            if g.action != "skip" and waiting[there] and not force:
+                later.append(g)
+                continue
+            force = False       # 서로 자리를 바꾸는 경우 하나만 먼저(번호 붙여) 푼다
+            move_group(g)
+            if g.action != "skip":
+                waiting[here] -= 1
+            count += 1
+            if count % 10 == 0 or count == total:
+                progress(L(f"이동 중…  {count}/{total}", f"Moving…  {count}/{total}"))
+                fraction(count, total)
+        force = len(later) == len(todo)
+        todo = later
+    return res
+
+
+def run_undo(root, moves, info, progress, should_stop, fraction):
+    """이동 기록을 거꾸로 되돌린다. 짝은 한 묶음으로 같은 번호를 쓴다."""
+    res = {"root": root, "restored": 0, "failed": [], "renamed": [], "left": [],
+           "stopped": False, "dirs": set(), "info": info}
+    if not os.path.isdir(root):     # 드라이브가 빠졌을 때 기록까지 잃지 않게
+        res["failed"].append(L(f"폴더를 찾을 수 없습니다: {root}",
+                               f"The folder was not found: {root}"))
+        res["left"], res["stopped"] = list(moves), True
+        return res
+    stems, home = info["stems"], info["stayed"]   # home = 원래부터 거기 있던 짝
+    sets = {}
+    for src, dst in reversed(moves):
+        stem = stems.get(src) or os.path.splitext(os.path.basename(src))[0]
+        sets.setdefault((_norm(os.path.dirname(src)), stem.lower()),
+                        (stem, []))[1].append((src, dst))
+
+    def is_free(folder, stem, items, n):
+        if any(os.path.lexists(os.path.join(folder, numbered_name(s, stem, n)))
+               for s, _d in items):
+            return False
+        if not any(_ext(s) in IMG_EXTS for s, _d in items):
+            return True
+        want = (stem + (f" ({n})" if n else "")).lower()
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            return True
+        return not any(
+            os.path.splitext(x)[0].lower() == want
+            and (_ext(x) in IMG_EXTS or _ext(x) in SIDECAR_EXTS)
+            and _norm(os.path.join(folder, x)) not in home for x in names)
+
+    left = []       # 되돌리지 못한 (src, dst) — 재시도용
+    todo = list(sets.values())
+    total = len(todo)
+    for i, (stem, items) in enumerate(todo, 1):
+        if should_stop():
+            res["stopped"] = True
+            for _stem, rest in todo[i - 1:]:
+                left.extend(rest)
+            break
+        here = [(s, d) for s, d in items if os.path.exists(d)]
+        for _s, d in items:
+            if not os.path.exists(d):       # 복구 불가 — 기록에서 제외
+                res["failed"].append(f"{os.path.basename(d)}: " + L(
+                    "파일이 그 위치에 없음", "the file is no longer there"))
+        if here:
+            folder = os.path.dirname(here[0][0])
+            cur = here[0][1]
+            try:
+                for _s, cur in here:
+                    os.rename(cur, cur)     # 사용 중이면 여기서 실패
+                os.makedirs(folder, exist_ok=True)
+                n = 0
+                while not is_free(folder, stem, here, n):
+                    n = n + 1 if n else 2
+                done, cur, err = move_set(
+                    [(d, os.path.join(folder, numbered_name(s, stem, n)))
+                     for s, d in here])
+            except Exception as e:
+                done, err = [], e
+            if err is not None:
+                res["failed"].append(f"{os.path.basename(cur)}: {err}")
+            ok = dict(done)
+            for s, d in here:
+                if d not in ok:
+                    left.append((s, d))
+                    continue
+                res["restored"] += 1
+                res["dirs"].add(os.path.dirname(d))
+                if n:
+                    res["renamed"].append(os.path.basename(ok[d]))
+                else:       # 번호가 붙은 것은 제 이름이 아니므로 짝으로 치지 않는다
+                    home.add(_norm(ok[d]))
+        if i % 10 == 0 or i == total:
+            progress(L(f"되돌리는 중…  {i}/{total}", f"Putting back…  {i}/{total}"))
+            fraction(i, total)
+    res["left"] = list(reversed(left))
+    return res
 
 
 # ============================================================================
@@ -725,16 +1399,31 @@ class ThumbWorker(QThread):
         super().__init__()
         self.items = items              # [(row, path)]
         self._stop = False
+        self._proc = None               # 실행 중인 ffmpeg
 
     def stop(self):
         self._stop = True
+        self._kill_proc()
+
+    def _kill_proc(self):
+        proc = self._proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+    def _on_proc(self, proc):
+        self._proc = proc
+        if self._stop:
+            self._kill_proc()
 
     def run(self):
         total = len(self.items)
         for i, (row, path) in enumerate(self.items, 1):
             if self._stop:
                 return
-            data, err = load_thumb_bytes(path)
+            data, err = load_thumb_bytes(path, on_proc=self._on_proc)
             if data:
                 self.thumb_ready.emit(row, data)
             else:
@@ -1094,7 +1783,14 @@ class WorkerSlotsMixin:
         self.lbl_status.setText(msg)
 
     def _is_current_thumb_signal(self):
-        return self.sender() is self.worker
+        return self.worker is not None and self.sender() is self.worker
+
+    def _is_stale_result(self):
+        """취소했거나 새 스캔으로 바뀐 뒤 늦게 도착한 결과인가."""
+        wk = self.sender()
+        if wk is None or wk is self.op_worker:
+            return False
+        return wk is not self.scan_worker or wk._stop
 
     def _stop_thumbs(self):
         """썸네일 로딩을 멈춘다 — 읽는 중인 파일은 이동/삭제가 실패하므로
@@ -1102,7 +1798,82 @@ class WorkerSlotsMixin:
         if self.worker:
             self.worker.stop()
             self.worker.wait()
+            self.worker = None      # 대기열에 남은 예전 신호는 무시된다
         self.bar.hide()
+
+    def _cancel_scan(self):
+        """진행 중인 스캔/분석을 버린다 (파일 작업 중이면 아무것도 안 함)."""
+        if (not getattr(self, "_busy", False)
+                or (self.op_worker and self.op_worker.isRunning())):
+            return False
+        if self.scan_worker:
+            self.scan_worker.stop()
+        self._set_busy(False)
+        return True
+
+    def _other_tabs(self):
+        tabs = getattr(self.window(), "tabs", None)
+        if tabs is None:
+            return []
+        return [tabs.widget(i) for i in range(tabs.count())
+                if tabs.widget(i) is not self]
+
+    def _blocked_by_other_tab(self, ops_only=False):
+        """다른 탭이 작업 중이면 알리고 True. 같은 파일을 동시에 건드리지 않게."""
+        for t in self._other_tabs():
+            busy = getattr(t, "_busy", False)
+            if ops_only:
+                busy = busy and t.op_worker and t.op_worker.isRunning()
+            if busy:
+                QMessageBox.information(
+                    self, L("안내", "Notice"),
+                    L("다른 탭의 작업이 끝난 뒤에 실행하세요.",
+                      "Please wait until the task in the other tab has finished."))
+                return True
+        return False
+
+    def _stop_all_thumbs(self):
+        for t in [self] + self._other_tabs():
+            t._stop_thumbs()
+            # 취소한 스캔도 읽던 파일 하나는 마저 읽는다 — 놓을 때까지 기다린다
+            if t.scan_worker and t.scan_worker.isRunning():
+                t.scan_worker.stop()
+                t.scan_worker.wait()
+
+    def _confirm_delete(self, paths, root, text):
+        """삭제 확인. "bin"(휴지통) | "permanent"(영구 삭제 동의) | None(취소)."""
+        where = L(f"위치: {root}", f"Location: {root}")
+        if all(can_recycle(os.path.join(d, "x"))
+               for d in {os.path.dirname(os.path.abspath(p)) for p in paths}):
+            r = QMessageBox.question(
+                self, L("확인", "Confirm"),
+                text + "\n" + where + "\n\n"
+                + L("휴지통으로 보냅니다. 계속할까요?",
+                    "They will be sent to the Recycle Bin. Continue?"),
+                QMessageBox.Yes | QMessageBox.No)
+            return "bin" if r == QMessageBox.Yes else None
+        r = QMessageBox.warning(
+            self, L("영구 삭제 확인", "Confirm permanent deletion"),
+            text + "\n" + where + "\n\n"
+            + L("⚠ 이 위치(네트워크 폴더·USB·SD 카드 등)에는 휴지통이 없습니다.\n"
+                "지우면 되살릴 수 없습니다. 영구 삭제할까요?",
+                "⚠ This location (network folder, USB stick, SD card…) has no Recycle Bin.\n"
+                "Deleted files cannot be restored. Delete permanently?"),
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        return "permanent" if r == QMessageBox.Yes else None
+
+
+def deleted_message(res, what):
+    """삭제 결과 문구 — 휴지통인지 영구 삭제인지 실제로 한 일을 말한다."""
+    n = res["done"]
+    if res["permanent"]:
+        msg = L(f"{what} {n}개를 영구 삭제했습니다.", f"Permanently deleted {n} {what}.")
+    else:
+        msg = L(f"{what} {n}개를 휴지통으로 보냈습니다.",
+                f"Sent {n} {what} to the Recycle Bin.")
+    if res["stopped"]:
+        msg = L("중단됨 — ", "Stopped — ") + msg
+    return msg
 
 
 # ============================================================================
@@ -1187,13 +1958,17 @@ class CullTab(WorkerSlotsMixin, QWidget):
     def set_folder(self, path):
         """폴더 경로 갱신 (다른 탭에서 선택 시 동기화용).
 
-        다른 폴더로 바뀌면 지난 스캔 결과는 비운다 (작업 중이 아닐 때만).
+        다른 폴더로 바뀌면 지난 스캔 결과는 비우고, 진행 중인 스캔은 버린다 —
+        남겨 두면 화면에 보이는 폴더와 실제로 지워지는 폴더가 달라진다.
         """
         changed = (os.path.normcase(os.path.abspath(path))
                    != os.path.normcase(os.path.abspath(self.folder or ".")))
         self.folder = path
         self.lbl_path.setText(path)
-        if changed and not getattr(self, "_busy", False) and self.thumb_widgets:
+        if changed and self._cancel_scan():
+            self.lbl_status.setText(L("폴더가 바뀌어 취소했습니다. 다시 스캔하세요.",
+                                      "The folder has changed, so the scan was cancelled. Scan again."))
+        elif changed and not getattr(self, "_busy", False) and self.thumb_widgets:
             self._clear_results()
             self.lbl_status.setText("")
 
@@ -1238,6 +2013,8 @@ class CullTab(WorkerSlotsMixin, QWidget):
         if not self.folder:
             QMessageBox.warning(self, L("안내", "Notice"), L("폴더를 먼저 선택하세요.", "Choose a folder first."))
             return
+        if self._blocked_by_other_tab(ops_only=True):
+            return
         if self.scan_worker:
             self.scan_worker.stop()
             self.scan_worker.wait()
@@ -1263,22 +2040,28 @@ class CullTab(WorkerSlotsMixin, QWidget):
         self.scan_worker.start()
 
     def _on_scan_failed(self, msg):
+        if self._is_stale_result():
+            return
         self._set_busy(False)
         self.lbl_status.setText(L(f"스캔 오류: {msg}", f"Scan error: {msg}"))
 
     def _on_scan_done(self, cands):
+        if self._is_stale_result():
+            return
         self._set_busy(False)
+        self._raws = dict(cands)    # 삭제 직전에 RAW가 아직 있는지 다시 본다
+        self._status_suffix = ""
         if not cands:
-            self.lbl_status.setText(L("삭제 후보가 없습니다.", "No files to delete were found."))
+            self.lbl_status.setText(L("삭제 후보가 없습니다.", "No files to delete were found.")
+                                    + self._status_suffix)
             return
 
         # 표시 상한 (메모리/속도 보호 — ⚙ 설정에서 변경 가능)
-        self._status_suffix = ""
         max_thumbs = get_max_thumbs()
         total_found = len(cands)
         if total_found > max_thumbs:
             cands = cands[:max_thumbs]
-            self._status_suffix = (
+            self._status_suffix += (
                 L(f" — 전체 {total_found}개 중 {max_thumbs}개만 표시",
                     f" — showing {max_thumbs} of {total_found}"))
             QMessageBox.information(
@@ -1347,15 +2130,25 @@ class CullTab(WorkerSlotsMixin, QWidget):
         if 0 <= idx < len(self.thumb_widgets):
             self.thumb_widgets[idx].set_error(msg)
 
+    def _show_ready_status(self):
+        total = len(self.thumb_widgets)
+        self.lbl_status.setText(
+            L(f"후보 {total}개 (체크된 항목이 삭제 대상)",
+                f"Candidates: {total} (ticked items will be deleted)")
+            + getattr(self, "_status_suffix", ""))
+
+    def _stop_thumbs(self):
+        loading = self.worker is not None and self.worker.isRunning()
+        super()._stop_thumbs()
+        if loading and self.thumb_widgets:
+            self._show_ready_status()
+
     def on_progress(self, done, total):
         if not self._is_current_thumb_signal():
             return
         if done >= total:
             self.bar.hide()
-            self.lbl_status.setText(
-                L(f"후보 {total}개 (체크된 항목이 삭제 대상)",
-                    f"Candidates: {total} (ticked items will be deleted)")
-                + getattr(self, "_status_suffix", ""))
+            self._show_ready_status()
         else:
             self.bar.setRange(0, total)
             self.bar.setValue(done)
@@ -1381,15 +2174,17 @@ class CullTab(WorkerSlotsMixin, QWidget):
                                  "pip install send2trash",
                                      "send2trash is not installed.\npip install send2trash"))
             return
-        r = QMessageBox.question(
-            self, L("확인", "Confirm"), L(f"{len(paths)}개 파일을 휴지통으로 보냅니다.\n계속할까요?",
-                f"{len(paths)} files will be sent to the Recycle Bin.\nContinue?"),
-            QMessageBox.Yes | QMessageBox.No)
-        if r != QMessageBox.Yes:
+        if self._blocked_by_other_tab():
             return
+        how = self._confirm_delete(paths, self._scan_root, L(
+            f"{len(paths)}개 파일을 지웁니다.", f"{len(paths)} files will be deleted."))
+        if how is None:
+            return
+        permanent = how == "permanent"
+        raws = {p: self._raws.get(p, []) for p in paths}
 
         # 휴지통 보내기는 파일당 시간이 걸리므로 백그라운드에서 (취소 가능)
-        self._stop_thumbs()
+        self._stop_all_thumbs()
         self._set_busy(True)
 
         def work(progress, should_stop, fraction):
@@ -1397,17 +2192,22 @@ class CullTab(WorkerSlotsMixin, QWidget):
             total = len(paths)
             for i, p in enumerate(paths, 1):
                 if should_stop():
-                    return {"done": done, "failed": failed, "stopped": True}
+                    return {"done": done, "failed": failed, "stopped": True,
+                            "permanent": permanent}
                 try:
-                    send2trash(os.path.abspath(p))
+                    if not any(os.path.exists(r) for r in raws[p]):
+                        raise OSError(L("RAW 짝이 없어져서 남겨 두었습니다",
+                                        "kept, because its RAW file is gone"))
+                    delete_item(p, permanent)
                     done += 1
                 except Exception as e:
                     failed.append(f"{os.path.basename(p)}: {e}")
                 if i % 5 == 0 or i == total:
-                    progress(L(f"휴지통으로 보내는 중…  {i}/{total}",
-                        f"Sending to Recycle Bin…  {i}/{total}"))
+                    progress(L(f"지우는 중…  {i}/{total}",
+                        f"Deleting…  {i}/{total}"))
                     fraction(i, total)
-            return {"done": done, "failed": failed, "stopped": False}
+            return {"done": done, "failed": failed, "stopped": False,
+                    "permanent": permanent}
 
         self.op_worker = OpWorker(work)
         self.op_worker.progress.connect(self._on_worker_msg)
@@ -1418,12 +2218,10 @@ class CullTab(WorkerSlotsMixin, QWidget):
 
     def _on_trash_done(self, res):
         self._set_busy(False)
+        if getattr(self.window(), "_closing", False):
+            return
         self.scan()  # 새로고침
-        msg = L(f"{res['done']}개를 휴지통으로 보냈습니다.",
-            f"Sent {res['done']} files to the Recycle Bin.")
-        if res["stopped"]:
-            msg = L(f"중단됨 — {res['done']}개만 휴지통으로 보냈습니다.",
-                f"Stopped — only {res['done']} files were sent to the Recycle Bin.")
+        msg = deleted_message(res, L("파일", "files"))
         if res["failed"]:
             msg += L(f"\n실패 {len(res['failed'])}개:\n",
                 f"\nFailed: {len(res['failed'])}\n") + "\n".join(res["failed"][:20])
@@ -1442,6 +2240,7 @@ class DateTab(WorkerSlotsMixin, QWidget):
         self.op_worker = None   # 이동/되돌리기 작업 (백그라운드)
         self.on_folder_changed = None   # 탭 간 폴더 동기화 콜백
         self.plan = []          # [(src_path, target_folder, datetime, reliable)]
+        self.n_cloud = 0        # 온라인 전용이라 뺀 파일 수
         self.plan_root = ""     # plan을 분석한 폴더 — 이동은 항상 이 폴더 기준
         self.previews = []      # 모든 DatedThumb
         self.sort_mode = "name"  # "name" | "date"
@@ -1553,9 +2352,15 @@ class DateTab(WorkerSlotsMixin, QWidget):
         다른 폴더로 바뀌면 지난 분석 결과는 비운다 — 남겨 두면 예전 폴더의
         파일이 새 폴더 아래로 이동될 수 있다.
         """
+        changed = _norm(path) != _norm(self.folder or ".")
         self.folder = path
         self.lbl_path.setText(path)
-        if (self.plan and not getattr(self, "_busy", False)
+        if changed and self._cancel_scan():
+            self.plan = []
+            self.render_plan()
+            self.lbl_status.setText(L("폴더가 바뀌어 취소했습니다. 다시 분석하세요.",
+                "The folder has changed, so the analysis was cancelled. Analyze again."))
+        elif (self.plan and not getattr(self, "_busy", False)
                 and os.path.normcase(os.path.abspath(path))
                 != os.path.normcase(os.path.abspath(self.plan_root))):
             self.plan = []
@@ -1625,12 +2430,12 @@ class DateTab(WorkerSlotsMixin, QWidget):
         if not self.folder:
             QMessageBox.warning(self, L("안내", "Notice"), L("폴더를 먼저 선택하세요.", "Choose a folder first."))
             return
+        if self._blocked_by_other_tab(ops_only=True):
+            return
         if self.scan_worker:
             self.scan_worker.stop()
             self.scan_worker.wait()
-        if self.worker:
-            self.worker.stop()
-            self.worker.wait()
+        self._stop_thumbs()
 
         # 촬영일 분석은 파일마다 EXIF를 읽어 느리므로 백그라운드에서 진행
         self._set_busy(True)
@@ -1654,11 +2459,15 @@ class DateTab(WorkerSlotsMixin, QWidget):
             total = len(files)
             # 2) 촬영일 읽기 (느림) — N/전체로 진행률 표시
             plan = []
+            cloud = set()   # 온라인 전용 파일이 있는 (폴더, 이름) — 짝째 제외
             for i, full in enumerate(files, 1):
                 if should_stop():
                     return None
                 try:
                     dt, reliable = capture_date_ex(full)
+                except CloudFileError:
+                    dt = None
+                    cloud.add(os.path.splitext(full)[0].lower())
                 except (OSError, ValueError, OverflowError):
                     dt = None   # 분석 도중 사라졌거나 날짜를 읽을 수 없는 파일
                 if dt is not None:
@@ -1667,7 +2476,11 @@ class DateTab(WorkerSlotsMixin, QWidget):
                     progress(L(f"촬영일 분석 중…  {i}/{total}",
                         f"Reading capture dates…  {i}/{total}"))
                     fraction(i, total)
-            return folder, plan
+            # 3) 같은 이름의 짝(RAW+JPG)은 한쪽 촬영일만 읽혀도 같은 날짜로
+            n_cloud = sum(os.path.splitext(x)[0].lower() in cloud for x in files)
+            fixed = pair_dates([e for e in plan
+                                if os.path.splitext(e[0])[0].lower() not in cloud], fmt)
+            return folder, fixed, n_cloud
 
         self.scan_worker = ScanWorker(work)
         self.scan_worker.progress.connect(self._on_worker_msg)
@@ -1677,20 +2490,22 @@ class DateTab(WorkerSlotsMixin, QWidget):
         self.scan_worker.start()
 
     def _on_analyze_failed(self, msg):
+        if self._is_stale_result():
+            return
         self._set_busy(False)
         self.lbl_status.setText(L(f"분석 오류: {msg}", f"Analysis error: {msg}"))
 
     def _on_analyze_done(self, result):
+        if self._is_stale_result():
+            return
         self._set_busy(False)
-        root, plan = result or (self.folder, [])
+        root, plan, self.n_cloud = result or (self.folder, [], 0)
         self.plan_root = root
         self.plan = plan or []
         self.render_plan()
 
     def render_plan(self):
-        if self.worker:
-            self.worker.stop()
-            self.worker.wait()
+        self._stop_thumbs()
         # 기존 구역 제거
         while self.vbox.count() > 1:
             item = self.vbox.takeAt(0)
@@ -1700,8 +2515,11 @@ class DateTab(WorkerSlotsMixin, QWidget):
                 w.deleteLater()
         self.previews = []
 
+        n_cloud = L(f" · 온라인 전용 {self.n_cloud}개 제외 (내려받은 뒤 다시 분석)",
+                        f" · {self.n_cloud} online-only files left out (download them, then analyze again)") if self.n_cloud else ""
         if not self.plan:
-            self.lbl_status.setText(L("대상 파일이 없습니다.", "No files to sort were found."))
+            self.lbl_status.setText(
+                L("대상 파일이 없습니다.", "No files to sort were found.") + n_cloud)
             return
 
         # 대상 날짜 폴더별로 묶기
@@ -1758,7 +2576,7 @@ class DateTab(WorkerSlotsMixin, QWidget):
                 f" · no capture date: {n_mtime} (modified date used)")
         if omitted > 0:
             status += L(f" · 미리보기 {shown}개만 표시", f" · showing {shown} previews only")
-        self.lbl_status.setText(status)
+        self.lbl_status.setText(status + n_cloud)
         if worker_items:
             self.worker = ThumbWorker(worker_items)
             self.worker.thumb_ready.connect(self.on_thumb)
@@ -1790,7 +2608,7 @@ class DateTab(WorkerSlotsMixin, QWidget):
             self.bar.setValue(done)
             self.bar.show()
 
-    def _ask_conflict(self, src, dst):
+    def _ask_conflict(self, src, dst, count=1, over_ok=True):
         """같은 이름 파일 충돌 시 처리 방법을 묻는다. (선택, 모두적용여부) 반환.
 
         선택: "overwrite" | "rename" | "skip" | "cancel"
@@ -1816,17 +2634,27 @@ class DateTab(WorkerSlotsMixin, QWidget):
             f"File:  {os.path.basename(dst)}\n"
             f"  • File to move:  {info(src)}\n"
             f"  • Existing file:  {info(dst)}\n\n"
-            f"What should be done?"))
+            f"What should be done?")
+            + (L(f"\n\n(RAW·JPG·보정 정보 등 같은 이름의 파일 {count}개를 함께 처리합니다)",
+                 f"\n\n(All {count} files of that name - RAW, JPG, edits - are handled together)")
+               if count > 1 else "")
+            + ("" if over_ok else
+               L("\n\n그 자리에 다른 사진의 RAW나 보정 정보가 있어 덮어쓰기는 할 수 없습니다.",
+                 "\n\nOverwriting is not offered: a RAW or edit file of another photo is there."))
+            + ("" if can_recycle(dst) else
+               L("\n\n이 위치에는 휴지통이 없어 덮어쓰기는 할 수 없습니다.",
+                 "\n\nOverwriting is not offered: this location has no Recycle Bin.")))
         chk = QCheckBox(L("남은 충돌에 모두 적용", "Apply to all remaining conflicts"))
         box.setCheckBox(chk)
-        b_over = box.addButton(L("덮어쓰기", "Overwrite"), QMessageBox.DestructiveRole)
+        b_over = (box.addButton(L("덮어쓰기", "Overwrite"), QMessageBox.DestructiveRole)
+                  if over_ok and can_recycle(dst) else None)
         b_ren = box.addButton(L("이름 바꿔 이동", "Rename and move"), QMessageBox.AcceptRole)
         b_skip = box.addButton(L("건너뛰기", "Skip"), QMessageBox.ActionRole)
         box.addButton(L("취소 (중단)", "Cancel (stop)"), QMessageBox.RejectRole)
         box.setDefaultButton(b_ren)
         box.exec()
         clicked = box.clickedButton()
-        if clicked is b_over:
+        if b_over is not None and clicked is b_over:
             choice = "overwrite"
         elif clicked is b_ren:
             choice = "rename"
@@ -1836,101 +2664,42 @@ class DateTab(WorkerSlotsMixin, QWidget):
             choice = "cancel"
         return choice, chk.isChecked()
 
-    def _resolve_conflicts(self):
-        """이동 전 충돌을 미리 검사해 사용자 결정을 받는다 (UI 스레드).
-
-        반환: [(src, dst, action)] — action: move|rename|overwrite|skip
-              None = 사용자가 취소.
-        """
-        ops = []
-        policy = None
-        planned = set()   # 이번 이동에서 이미 배정된 목적지 (대소문자 무시)
-        for src, folder, dt, reliable in self.plan:
-            dst_dir = os.path.join(self.plan_root, *folder.split("/"))
-            dst = os.path.join(dst_dir, os.path.basename(src))
-            key = os.path.normcase(os.path.abspath(dst))
-            if os.path.normcase(os.path.abspath(src)) == key:
-                continue
-            action = "move"
-            if key in planned:
-                # 이번에 함께 옮기는 다른 파일과 이름이 겹침 (서로 다른 폴더의
-                # 같은 이름 파일) — 둘 다 원본이므로 묻지 않고 번호를 붙여 보존.
-                # '덮어쓰기'를 적용하면 방금 옮긴 파일이 휴지통으로 가 버린다.
-                action = "rename"
-            elif os.path.exists(dst):
-                act = policy
-                if act is None:
-                    act, apply_all = self._ask_conflict(src, dst)
-                    if act == "cancel":
-                        return None
-                    if apply_all:
-                        policy = act
-                if act == "skip":
-                    ops.append((src, dst, "skip"))
-                    continue
-                action = act   # rename | overwrite
-            planned.add(key)
-            ops.append((src, dst, action))
-        return ops
-
     def run_move(self):
         if not self.plan:
             QMessageBox.information(self, L("안내", "Notice"), L("먼저 분석을 실행하세요.", "Run an analysis first."))
             return
+        if self._blocked_by_other_tab():
+            return
+        root = self.plan_root
+        groups = build_move_groups(self.plan, root)     # 이미 제자리인 파일은 빠진다
+        n_media = sum(len(g.media) for g in groups)
+        n_side = sum(len(g.sidecars) for g in groups)
+        if not groups:
+            QMessageBox.information(self, L("안내", "Notice"), L("이동할 파일이 없습니다.", "There are no files to move."))
+            return
+        side = L(f"함께 옮길 보정 정보 파일(.xmp 등): {n_side}개\n",
+                 f"Edit files moved along (.xmp and so on): {n_side}\n") if n_side else ""
         r = QMessageBox.question(
             self, L("확인", "Confirm"),
-            L(f"{len(self.plan)}개 파일을 촬영일 폴더로 이동합니다.\n"
-            f"위치: {self.plan_root}\n계속할까요?",
-                f"{len(self.plan)} files will be moved into capture-date folders.\n"
-            f"Location: {self.plan_root}\nContinue?"),
+            L(f"{n_media}개 파일을 촬영일 폴더로 이동합니다.\n{side}"
+              f"위치: {root}\n계속할까요?",
+              f"{n_media} files will be moved into capture-date folders.\n{side}"
+              f"Location: {root}\nContinue?"),
             QMessageBox.Yes | QMessageBox.No)
         if r != QMessageBox.Yes:
             return
-        ops = self._resolve_conflicts()   # 충돌 질문은 이동 시작 전에 모두 처리
-        if ops is None:
-            return
-        if not ops:
-            QMessageBox.information(self, L("안내", "Notice"), L("이동할 파일이 없습니다.", "There are no files to move."))
+        # 충돌 질문은 이동 시작 전에 모두 처리
+        if resolve_move_conflicts(groups, self._ask_conflict) is None:
             return
 
         # 실제 이동은 백그라운드에서 (창 멈춤 방지, 취소 가능)
-        self._stop_thumbs()
+        self._stop_all_thumbs()
         self._set_busy(True)
-        root = self.plan_root
 
         def work(progress, should_stop, fraction):
-            moved = skipped = 0
-            failed, moves = [], []
-            stopped = False
-            total = len(ops)
-            for i, (src, dst, action) in enumerate(ops, 1):
-                if should_stop():
-                    stopped = True
-                    break
-                try:
-                    if action == "skip":
-                        skipped += 1
-                    else:
-                        if (action == "overwrite" and os.path.exists(dst)
-                                and send2trash is not None):
-                            # 기존 파일은 휴지통으로 (실수해도 복구 가능).
-                            # send2trash가 없으면 영구 삭제하지 않고
-                            # 아래에서 번호를 붙여 둘 다 보존한다.
-                            send2trash(os.path.abspath(dst))
-                        os.makedirs(os.path.dirname(dst), exist_ok=True)
-                        d = dst
-                        if os.path.exists(d):   # rename 또는 예상 밖 충돌
-                            d = unique_path(d)
-                        shutil.move(src, d)
-                        moves.append((src, d))
-                        moved += 1
-                except Exception as e:
-                    failed.append(f"{os.path.basename(src)}: {e}")
-                if i % 10 == 0 or i == total:
-                    progress(L(f"이동 중…  {i}/{total}", f"Moving…  {i}/{total}"))
-                    fraction(i, total)
-            return {"moved": moved, "skipped": skipped, "failed": failed,
-                    "moves": moves, "stopped": stopped, "root": root}
+            res = run_move_groups(groups, progress, should_stop, fraction)
+            res["root"] = root
+            return res
 
         self.op_worker = OpWorker(work)
         self.op_worker.progress.connect(self._on_worker_msg)
@@ -1944,17 +2713,25 @@ class DateTab(WorkerSlotsMixin, QWidget):
         moves = res["moves"]
         root = res["root"]
         if moves:
-            self.undo_stack.append((root, moves))
+            self.undo_stack.append((root, moves, {"stems": res["stems"],
+                                                  "stayed": res["stayed"]}))
             self.btn_undo.setEnabled(True)
         # 형식을 바꿔 재정리한 경우 등, 비게 된 '옛 날짜 폴더'를 정리
         cleaned = remove_empty_date_dirs(
             {os.path.dirname(s) for s, _d in moves}, root)
+        if getattr(self.window(), "_closing", False):
+            return
+        self.plan = []      # 파일 위치가 바뀌었으니 지난 계획으로는 옮기지 않는다
+        self.render_plan()
         self.analyze()
         if res["stopped"]:
             msg = L(f"중단됨 — {res['moved']}개만 이동했습니다.",
                 f"Stopped — only {res['moved']} files were moved.")
         else:
             msg = L(f"{res['moved']}개 이동 완료.", f"Moved {res['moved']} files.")
+        if res["sidecars"]:
+            msg += L(f"\n보정 정보 파일(.xmp 등) {res['sidecars']}개도 함께 옮겼습니다.",
+                f"\nEdit files moved along (.xmp and so on): {res['sidecars']}.")
         if res["skipped"]:
             msg += L(f"\n건너뜀 {res['skipped']}개.", f"\nSkipped: {res['skipped']}.")
         if cleaned:
@@ -1974,7 +2751,9 @@ class DateTab(WorkerSlotsMixin, QWidget):
         if not self.undo_stack:
             QMessageBox.information(self, L("안내", "Notice"), L("되돌릴 이동 기록이 없습니다.", "There is no move to undo."))
             return
-        root, moves = self.undo_stack[-1]
+        if self._blocked_by_other_tab():
+            return
+        root, moves, info = self.undo_stack[-1]
         r = QMessageBox.question(
             self, L("실행 취소", "Undo"),
             L(f"가장 최근에 이동한 {len(moves)}개 파일을 원래 위치로 되돌립니다.\n계속할까요?",
@@ -1982,43 +2761,11 @@ class DateTab(WorkerSlotsMixin, QWidget):
             QMessageBox.Yes | QMessageBox.No)
         if r != QMessageBox.Yes:
             return
-        self._stop_thumbs()
+        self._stop_all_thumbs()
         self._set_busy(True)
-        rev = list(reversed(moves))
 
         def work(progress, should_stop, fraction):
-            restored, failed = 0, []
-            left = []          # 되돌리지 못한 (src, dst) — 재시도용
-            made_dirs = set()
-            total = len(rev)
-            for i, (src, dst) in enumerate(rev, 1):
-                if should_stop():
-                    left.extend(rev[i - 1:])   # 아직 시도 안 한 것들
-                    break
-                try:
-                    if not os.path.exists(dst):
-                        failed.append(
-                            L(f"{os.path.basename(dst)}: 파일이 그 위치에 없음",
-                                f"{os.path.basename(dst)}: the file is no longer there"))
-                        continue   # 복구 불가 — 기록에서 제외
-                    if os.path.exists(src):
-                        failed.append(
-                            L(f"{os.path.basename(dst)}: 원래 위치에 같은 이름 파일이 있음",
-                                f"{os.path.basename(dst)}: a file with the same name is in the original location"))
-                        left.append((src, dst))
-                        continue
-                    os.makedirs(os.path.dirname(src), exist_ok=True)
-                    shutil.move(dst, src)
-                    made_dirs.add(os.path.dirname(dst))
-                    restored += 1
-                except Exception as e:
-                    failed.append(f"{os.path.basename(dst)}: {e}")
-                    left.append((src, dst))
-                if i % 10 == 0 or i == total:
-                    progress(L(f"되돌리는 중…  {i}/{total}", f"Putting back…  {i}/{total}"))
-                    fraction(i, total)
-            return {"restored": restored, "failed": failed, "left": left,
-                    "dirs": made_dirs, "root": root}
+            return run_undo(root, moves, info, progress, should_stop, fraction)
 
         self.op_worker = OpWorker(work)
         self.op_worker.progress.connect(self._on_worker_msg)
@@ -2031,12 +2778,20 @@ class DateTab(WorkerSlotsMixin, QWidget):
         self._set_busy(False)
         self.undo_stack.pop()
         if res["left"]:   # 못 되돌린 것들은 스택에 남겨 재시도 가능하게
-            self.undo_stack.append((res["root"], list(reversed(res["left"]))))
+            self.undo_stack.append((res["root"], res["left"], res["info"]))
         # 비게 된 날짜 폴더 정리 (날짜 이름 폴더만, root 안쪽에서만)
         remove_empty_date_dirs(res["dirs"], res["root"])
+        if getattr(self.window(), "_closing", False):
+            return
+        self.plan = []      # 파일 위치가 바뀌었으니 지난 계획으로는 옮기지 않는다
+        self.render_plan()
         self.analyze()
         msg = L(f"{res['restored']}개 파일을 원래 위치로 되돌렸습니다.",
             f"Put {res['restored']} files back where they were.")
+        if res["renamed"]:
+            msg += L(f"\n원래 자리에 같은 이름의 파일이 있어 번호를 붙인 것 {len(res['renamed'])}개:\n",
+                f"\nNumbered, because a file of that name is in the original place: {len(res['renamed'])}\n") \
+                + "\n".join(res["renamed"][:15])
         if res["left"]:
             msg += (L(f"\n남은 {len(res['left'])}개는 [실행 취소]를 다시 누르면 "
                     f"재시도합니다.",
@@ -2047,6 +2802,17 @@ class DateTab(WorkerSlotsMixin, QWidget):
                 f"\nFailed: {len(res['failed'])}\n")
                     + "\n".join(res["failed"][:15]))
         QMessageBox.information(self, L("실행 취소", "Undo"), msg)
+        # 계속 실패하는 파일 때문에 그 이전 이동까지 못 되돌리는 일이 없게
+        if res["left"] and not res["stopped"] and len(self.undo_stack) > 1:
+            r = QMessageBox.question(
+                self, L("실행 취소", "Undo"),
+                L(f"되돌리지 못한 {len(res['left'])}개를 건너뛰고, 그 이전 이동을 되돌릴 수 있게 할까요?\n"
+                  f"(건너뛴 파일은 지금 자리에 그대로 남습니다)",
+                  f"Skip the {len(res['left'])} files that could not be put back, so that the earlier move can be undone?\n"
+                  f"(Skipped files stay where they are now)"),
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if r == QMessageBox.Yes:
+                self.undo_stack.pop()
 
 
 # ============================================================================
@@ -2148,13 +2914,17 @@ class FolderDeleteTab(WorkerSlotsMixin, QWidget):
     def set_folder(self, path):
         """폴더 경로 갱신 (다른 탭에서 선택 시 동기화용).
 
-        다른 폴더로 바뀌면 지난 스캔 결과는 비운다 (작업 중이 아닐 때만).
+        다른 폴더로 바뀌면 지난 스캔 결과는 비우고, 진행 중인 스캔은 버린다 —
+        남겨 두면 화면에 보이는 폴더와 실제로 지워지는 폴더가 달라진다.
         """
         changed = (os.path.normcase(os.path.abspath(path))
                    != os.path.normcase(os.path.abspath(self.root or ".")))
         self.root = path
         self.lbl_path.setText(path)
-        if changed and not getattr(self, "_busy", False) and self.folder_checks:
+        if changed and self._cancel_scan():
+            self.lbl_status.setText(L("폴더가 바뀌어 취소했습니다. 다시 스캔하세요.",
+                                      "The folder has changed, so the scan was cancelled. Scan again."))
+        elif changed and not getattr(self, "_busy", False) and self.folder_checks:
             self._clear_results()
             self.lbl_status.setText("")
 
@@ -2207,6 +2977,8 @@ class FolderDeleteTab(WorkerSlotsMixin, QWidget):
         if not self.root:
             QMessageBox.warning(self, L("안내", "Notice"), L("폴더를 먼저 선택하세요.", "Choose a folder first."))
             return
+        if self._blocked_by_other_tab(ops_only=True):
+            return
         marker = self.current_marker()
         bad = set('\\/:*?"<>|') & set(marker)
         if bad:
@@ -2249,10 +3021,14 @@ class FolderDeleteTab(WorkerSlotsMixin, QWidget):
         self.scan_worker.start()
 
     def _on_scan_failed(self, msg):
+        if self._is_stale_result():
+            return
         self._set_busy(False)
         self.lbl_status.setText(L(f"스캔 오류: {msg}", f"Scan error: {msg}"))
 
     def _on_scan_done(self, folders_data):
+        if self._is_stale_result():
+            return
         self._set_busy(False)
         if not folders_data:
             marker = getattr(self, "_last_marker", self.current_marker())
@@ -2372,16 +3148,17 @@ class FolderDeleteTab(WorkerSlotsMixin, QWidget):
             QMessageBox.critical(self, L("오류", "Error"), L("send2trash 미설치\npip install send2trash",
                 "send2trash is not installed\npip install send2trash"))
             return
-        r = QMessageBox.question(
-            self, L("확인", "Confirm"),
-            L(f"{len(paths)}개 폴더를 (안의 모든 파일 포함) 휴지통으로 보냅니다.\n계속할까요?",
-                f"{len(paths)} folders (with everything inside) will be sent to the Recycle Bin.\nContinue?"),
-            QMessageBox.Yes | QMessageBox.No)
-        if r != QMessageBox.Yes:
+        if self._blocked_by_other_tab():
             return
+        how = self._confirm_delete(paths, self._scan_root, L(
+            f"{len(paths)}개 폴더를 안의 모든 파일(RAW 포함)과 함께 지웁니다.",
+            f"{len(paths)} folders and everything inside them (RAW files too) will be deleted."))
+        if how is None:
+            return
+        permanent = how == "permanent"
 
         # 폴더가 크면 오래 걸리므로 백그라운드에서 (취소 가능)
-        self._stop_thumbs()
+        self._stop_all_thumbs()
         self._set_busy(True)
 
         def work(progress, should_stop, fraction):
@@ -2389,16 +3166,18 @@ class FolderDeleteTab(WorkerSlotsMixin, QWidget):
             total = len(paths)
             for i, p in enumerate(paths, 1):
                 if should_stop():
-                    return {"done": done, "failed": failed, "stopped": True}
-                progress(L(f"휴지통으로 보내는 중…  {i}/{total}",
-                    f"Sending to Recycle Bin…  {i}/{total}"))
+                    return {"done": done, "failed": failed, "stopped": True,
+                            "permanent": permanent}
+                progress(L(f"지우는 중…  {i}/{total}",
+                    f"Deleting…  {i}/{total}"))
                 fraction(i, total)
                 try:
-                    send2trash(os.path.abspath(p))
+                    delete_item(p, permanent)
                     done += 1
                 except Exception as e:
                     failed.append(f"{os.path.basename(p)}: {e}")
-            return {"done": done, "failed": failed, "stopped": False}
+            return {"done": done, "failed": failed, "stopped": False,
+                    "permanent": permanent}
 
         self.op_worker = OpWorker(work)
         self.op_worker.progress.connect(self._on_worker_msg)
@@ -2409,12 +3188,10 @@ class FolderDeleteTab(WorkerSlotsMixin, QWidget):
 
     def _on_trash_done(self, res):
         self._set_busy(False)
+        if getattr(self.window(), "_closing", False):
+            return
         self.scan()
-        msg = L(f"{res['done']}개 폴더를 휴지통으로 보냈습니다.",
-            f"Sent {res['done']} folders to the Recycle Bin.")
-        if res["stopped"]:
-            msg = L(f"중단됨 — {res['done']}개 폴더만 휴지통으로 보냈습니다.",
-                f"Stopped — only {res['done']} folders were sent to the Recycle Bin.")
+        msg = deleted_message(res, L("폴더", "folders"))
         if res["failed"]:
             msg += L(f"\n실패 {len(res['failed'])}개:\n",
                 f"\nFailed: {len(res['failed'])}\n") + "\n".join(res["failed"][:20])
@@ -2548,7 +3325,7 @@ _ABOUT_LIBS = """
 · pillow-heif — BSD-3 · libheif — LGPLv3<br>
 · send2trash — BSD-2<br>
 · ExifRead — BSD-3<br>
-· imageio-ffmpeg — BSD-2 · FFmpeg — LGPL-2.1+<br><br>
+· imageio-ffmpeg — BSD-2 · FFmpeg — GPLv3 (별도 실행 파일 / separate program)<br><br>
 """
 
 _WINDOWS = []   # 언어를 바꿔 새로 만든 창을 붙잡아 둔다 (참조가 없으면 사라짐)
@@ -2557,6 +3334,7 @@ _WINDOWS = []   # 언어를 바꿔 새로 만든 창을 붙잡아 둔다 (참조
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
+        self._closing = False
         self.setWindowTitle(f"Photo Culler  v{APP_VERSION}")
         self.resize(1120, 760)
         self.setMinimumSize(760, 520)
@@ -2648,6 +3426,12 @@ class MainWindow(QMainWindow):
             folder = getattr(old_tab, "folder", "") or getattr(old_tab, "root", "")
             if folder and os.path.isdir(folder):
                 new_tab.set_folder(folder)
+            if hasattr(old_tab, "chk_recursive"):
+                new_tab.chk_recursive.setChecked(old_tab.chk_recursive.isChecked())
+            if hasattr(old_tab, "ed_marker"):
+                new_tab.ed_marker.setText(old_tab.ed_marker.text())
+            if hasattr(old_tab, "sort_mode"):
+                new_tab.set_sort(old_tab.sort_mode)
             if getattr(old_tab, "undo_stack", None):
                 new_tab.undo_stack = old_tab.undo_stack
                 new_tab.btn_undo.setEnabled(True)
@@ -2659,17 +3443,40 @@ class MainWindow(QMainWindow):
     def show_about(self):
         QMessageBox.about(self, L("Photo Culler 정보", "About Photo Culler"), about_text())
 
+    def _running_ops(self):
+        tabs = [self.tabs.widget(i) for i in range(self.tabs.count())]
+        return [t.op_worker for t in tabs
+                if t.op_worker is not None and t.op_worker.isRunning()]
+
     def closeEvent(self, e):
+        if self._running_ops() and not self._closing:
+            r = QMessageBox.question(
+                self, L("작업 중", "Task in progress"),
+                L("파일을 옮기거나 지우는 중입니다. 중단하고 닫을까요?\n"
+                  "(지금까지 처리한 것은 그대로 남고, 닫으면 실행 취소를 할 수 없습니다)",
+                  "Files are being moved or deleted. Stop and close?\n"
+                  "(What is already done stays, and it cannot be undone after closing)"),
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if r != QMessageBox.Yes:
+                e.ignore()
+                return
+        ops = self._running_ops()
+        if ops:     # 처리 중인 파일을 마무리한 뒤에 닫는다
+            self._closing = True
+            for wk in ops:
+                wk.stop()
+            e.ignore()
+            QTimer.singleShot(100, self.close)
+            return
+        self._closing = True
+        self.hide()
+        # 실행 중인 스레드를 둔 채 끝내면 프로그램이 비정상 종료된다
         for i in range(self.tabs.count()):
             tab = self.tabs.widget(i)
-            for attr in ("scan_worker", "worker", "op_worker"):
-                wk = getattr(tab, attr, None)
-                if wk is not None and wk.isRunning():
+            for wk in (tab.scan_worker, tab.worker, tab.op_worker):
+                if wk is not None:
                     wk.stop()
-                    if attr == "op_worker":
-                        wk.wait()       # 옮기던 파일 하나는 끝까지 마무리
-                    else:
-                        wk.wait(5000)
+                    wk.wait()
         super().closeEvent(e)
 
 

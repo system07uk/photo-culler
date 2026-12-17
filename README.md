@@ -12,7 +12,8 @@ A Windows desktop tool for tidying up photos from digital cameras and phones. It
 - **Delete whole folders.** Collect your rejects in folders with a fixed name (`D` by default, changeable). The program finds every such folder, shows what is inside and how much space it takes, and sends the folders you tick to the Recycle Bin.
 - **Sort by capture date.** Moves photos and videos into date folders, using the EXIF capture date (for videos, the creation time stored in the file).
   - Folder name formats: `YY_MMDD`, `YYYY-MM-DD`, `YYYY/MM`, `YYYY/MM/DD`
-  - **Undo**: one button moves everything back
+  - RAW, JPG and edit files (`.xmp` and so on) of one photo move together
+  - **Undo**: one button puts the last move back; press it again for earlier ones
   - If a file of the same name already exists: overwrite, rename, or skip
   - Files without a capture date are marked, and the modified date is used instead
 
@@ -24,9 +25,9 @@ The screenshots use made-up sample images.
 
 ### Safety
 
-- Deletion goes to the **Recycle Bin**. The one exception is the optional `.bat` export in the folder tab, which writes `rd` commands that delete permanently when you run them.
+- Deletion goes to the **Recycle Bin**. Network folders, USB sticks and SD cards have none; there the program says so and asks before deleting permanently. The optional `.bat` export in the folder tab writes `rd` commands that delete permanently when you run them.
 - Scanning, moving and deleting run in the background with a progress bar, and can be **cancelled**.
-- Online-only cloud files (OneDrive and the like) are detected.
+- Online-only cloud files (OneDrive and the like) are detected and not downloaded.
 - Errors are logged to `%APPDATA%\PhotoCuller\error.log`.
 
 ### Supported formats
@@ -58,7 +59,31 @@ pip install pyinstaller markdown
 build.bat
 ```
 
+To run the tests: `python -m unittest discover -s tests`
+
 ## Changes
+
+### v1.2.2 (2026-12-17)
+
+A safety release. **Please update if you use any earlier version.**
+
+Cases where photos could be lost:
+
+- **Permanent deletion on network folders.** Network folders, USB sticks and SD cards have no Recycle Bin, and Windows deleted the files for good while the program said "sent to the Recycle Bin". The program now says so and asks first. Files that do not fit in the Recycle Bin (bin turned off, too large, path too long) are no longer deleted.
+- **False RAW+JPG pairs.** Sorting by date could bring different photos of the same name together, so that the only copy of a photo was offered for deletion. Such photos are now numbered as a set when they are sorted.
+- **Folder changed during a scan.** The screen showed the new folder while the ticked files were in the old one. The scan is now cancelled, and the confirmation shows the location.
+- **Overwrite** could send the existing file to the Recycle Bin although the new one was missing, or put a photo into the wrong date folder.
+- A JPG is kept if its RAW file disappeared after the scan.
+
+Other fixes:
+
+- Edit files (`.xmp` and so on) now move together with the photo.
+- A file in use no longer leaves a duplicate behind; a set that cannot be moved completely stays where it was.
+- One file that cannot be put back no longer blocks earlier undos.
+- Closing the window during a move asks first and no longer crashes.
+- Capture dates are read from Canon CR3, Fujifilm RAF and more HEIF files.
+- Online-only cloud files are no longer downloaded by a scan.
+- The table of contents in the Korean manual works, and the FFmpeg license is stated correctly (GPLv3).
 
 ### v1.2.1 (2026-12-07)
 
@@ -100,7 +125,9 @@ Please use [Issues](../../issues). If an error occurred, attaching `%APPDATA%\Ph
 | pillow-heif / libheif | BSD-3 / LGPLv3 |
 | send2trash | BSD-2 |
 | ExifRead | BSD-3 |
-| imageio-ffmpeg / FFmpeg | BSD-2 / LGPL-2.1+ |
+| imageio-ffmpeg / FFmpeg | BSD-2 / GPLv3 |
+
+FFmpeg is bundled in the exe as a separate program. See [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
 
 ---
 
@@ -126,7 +153,8 @@ Please use [Issues](../../issues). If an error occurred, attaching `%APPDATA%\Ph
 EXIF 촬영일(동영상은 컨테이너 생성 시각) 기준으로 날짜 폴더에 자동 분류합니다.
 
 - 폴더 형식 선택: `YY_MMDD` / `YYYY-MM-DD` / `YYYY/MM` / `YYYY/MM/DD`
-- **실행 취소** — 잘못 이동해도 버튼 한 번으로 원위치
+- 한 사진의 RAW·JPG·보정 정보(`.xmp` 등)를 함께 이동
+- **실행 취소** — 버튼을 누를 때마다 최근 이동부터 차례로 원위치
 - 같은 이름 충돌 시 덮어쓰기 / 이름 바꿔 이동 / 건너뛰기 선택
 - 촬영일이 없는 파일은 별도 표시 (수정일 기준임을 알려줌)
 
@@ -135,9 +163,9 @@ EXIF 촬영일(동영상은 컨테이너 생성 시각) 기준으로 날짜 폴�
 화면 그림의 사진은 예시로 만든 그림입니다.
 
 ### 안전 장치
-- 삭제는 **휴지통**으로 보냅니다. 폴더 통째 삭제 탭의 `.bat` 내보내기만 예외로, 실행하면 영구 삭제하는 `rd` 명령을 만듭니다.
+- 삭제는 **휴지통**으로 보냅니다. 휴지통이 없는 네트워크 폴더·USB·SD 카드에서는 영구 삭제임을 알리고 먼저 묻습니다. 폴더 통째 삭제 탭의 `.bat` 내보내기는 실행하면 영구 삭제하는 `rd` 명령을 만듭니다.
 - 이동·삭제·스캔 모두 백그라운드 실행 + 진행률 바 + **취소 가능**
-- OneDrive 등 온라인 전용(클라우드) 파일 감지
+- OneDrive 등 온라인 전용(클라우드) 파일을 감지해 내려받지 않음
 - 오류 자동 로깅 (`%APPDATA%\PhotoCuller\error.log`)
 
 ### 지원 형식
@@ -178,6 +206,28 @@ build.bat
 화면은 **한국어와 영어** 두 가지입니다(v1.2.0부터). 처음 켤 때는 Windows 표시 언어를 따르고, **[⚙ 설정] → 언어 / Language** 에서 언제든 바꿀 수 있습니다. 다시 켤 필요 없이 바로 바뀝니다.
 
 ## 변경 내역
+
+### v1.2.2 (2026-12-17)
+
+안전성 수정 버전입니다. **이전 버전을 쓰고 있다면 꼭 업데이트하세요.**
+
+**사진을 잃을 수 있던 문제**
+
+- **네트워크 폴더에서 영구 삭제**: 네트워크 폴더·USB·SD 카드에는 휴지통이 없어 Windows가 파일을 완전히 지우는데, 프로그램은 "휴지통으로 보냈습니다"라고 했습니다. 이제 영구 삭제임을 알리고 먼저 묻습니다. 휴지통에 못 들어가는 파일(휴지통 꺼짐·용량 초과·너무 긴 경로)은 지우지 않습니다.
+- **가짜 RAW+JPG 짝**: 촬영일 정리로 이름만 같은 다른 사진이 한곳에 모이면, 하나뿐인 사진이 삭제 후보가 됐습니다. 이제 정리할 때 묶음째 번호를 붙여 구분합니다.
+- **스캔 중 폴더 변경**: 화면에는 새 폴더가 보이는데 체크된 파일은 이전 폴더의 것이었습니다. 이제 스캔을 취소하고, 확인 창에 위치를 표시합니다.
+- **덮어쓰기**: 옮길 파일이 없어졌는데도 기존 파일을 휴지통으로 보내거나, 사진을 틀린 날짜 폴더에 넣던 문제
+- 스캔 뒤 RAW가 없어졌으면 남은 JPG를 지우지 않습니다.
+
+**그 밖의 수정**
+
+- 보정 정보 파일(`.xmp` 등)을 사진과 함께 옮깁니다.
+- 사용 중인 파일을 옮길 때 복사본이 남던 문제. 묶음 전체를 옮길 수 없으면 원래 자리에 둡니다.
+- 되돌리지 못하는 파일 하나 때문에 그 이전 이동을 되돌릴 수 없던 문제
+- 이동 중에 창을 닫으면 비정상 종료되던 문제. 이제 중단할지 먼저 묻습니다.
+- Canon CR3, Fujifilm RAF, 일부 HEIF의 촬영일을 읽습니다.
+- 온라인 전용(클라우드) 파일을 스캔할 때 내려받지 않습니다.
+- 한국어 메뉴얼의 목차 링크, FFmpeg 라이선스 표기(GPLv3)를 바로잡았습니다.
 
 ### v1.2.1 (2026-12-07)
 

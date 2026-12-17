@@ -7,6 +7,7 @@ build.bat에서 자동 실행됩니다. 수동 실행:
 """
 import os
 import sys
+import unicodedata
 
 import markdown
 
@@ -61,6 +62,28 @@ TEMPLATE = """<!DOCTYPE html>
 """
 
 
+def slugify(text, sep="-"):
+    """제목 → 주소. GitHub와 같은 규칙이라 목차 링크가 양쪽에서 모두 작동한다.
+
+    (markdown 기본값은 한글을 지워서 목차 링크가 끊어진다)
+    """
+    keep = (c for c in text.strip().lower()
+            if c in "-_ " or unicodedata.category(c)[0] in "LM"
+            or unicodedata.category(c) == "Nd")
+    return "".join(keep).replace(" ", "-")
+
+
+def render(md, lang, title):
+    """메뉴얼 md 본문 → 완성된 HTML 문서."""
+    # 메뉴얼끼리의 .md 링크는 exe 안에서도 열리도록 .html 로 바꾼다
+    for s, d, _, _ in MANUALS:
+        md = md.replace(f"]({s})", f"]({d})")
+    body = markdown.markdown(
+        md, extensions=["tables", "fenced_code", "toc"],
+        extension_configs={"toc": {"slugify": slugify}})
+    return TEMPLATE.format(body=body, lang=lang, title=title)
+
+
 def main():
     here = os.path.dirname(os.path.abspath(__file__))
     failed = False
@@ -73,12 +96,8 @@ def main():
             continue
         with open(src, encoding="utf-8") as f:
             md = f.read()
-        # 메뉴얼끼리의 .md 링크는 exe 안에서도 열리도록 .html 로 바꾼다
-        for s, d, _, _ in MANUALS:
-            md = md.replace(f"]({s})", f"]({d})")
-        body = markdown.markdown(md, extensions=["tables", "fenced_code", "toc"])
         with open(dst, "w", encoding="utf-8") as f:
-            f.write(TEMPLATE.format(body=body, lang=lang, title=title))
+            f.write(render(md, lang, title))
         print(f"생성 완료: {dst}")
     if failed:
         sys.exit(1)

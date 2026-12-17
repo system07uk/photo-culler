@@ -35,13 +35,13 @@
 **Main points**
 
 - 🖼️ **Thumbnail previews**: check with your eyes before deleting (RAW, HEIC and video included)
-- 🗑️ **Safe deletion**: files go to the **Recycle Bin**, not permanent deletion (they can be restored)
+- 🗑️ **Safe deletion**: files go to the **Recycle Bin**, not permanent deletion (they can be restored). Where there is no Recycle Bin (network folders, USB sticks, SD cards) the program **says so and asks again**
 - ⚡ **Background work**: the window does not freeze while scanning or analyzing
 - ☁️ **Cloud files**: online-only files that have not been downloaded yet (OneDrive and the like) are marked
 
 ### Language
 
-The program has a Korean and an English interface. On first start it follows the Windows display language: Korean on a Korean Windows, English otherwise. To change it, open **[⚙ Settings]** at the top right, choose **언어 / Language**, and press Save. The window is rebuilt in the new language at once; scan results on screen are cleared, but the undo history of the Sort by date tab is kept. The language cannot be changed while a task is running.
+The program has a Korean and an English interface. On first start it follows the Windows display language: Korean on a Korean Windows, English otherwise. To change it, open **[⚙ Settings]** at the top right, choose **언어 / Language**, and press Save. The window is rebuilt in the new language at once; scan results on screen are cleared, but your options and the undo history of the Sort by date tab are kept. The language cannot be changed while a task is running.
 
 ---
 
@@ -138,6 +138,8 @@ When you shoot RAW, many cameras also save a JPG with the same name (for example
 - Only ordinary images whose file name (without extension) is **the same** as a **RAW file in the same folder** become candidates.
 - RAW files themselves are never offered for deletion.
 - A JPG on its own, without a RAW partner, is not a candidate.
+- This includes not only JPGs made by the camera but also **JPGs exported later from an editing program**, if they have the same name in the same folder. Keep exports you want to save in a separate folder such as `Export`.
+- If the RAW file has disappeared since the scan, its JPG is kept.
 
 ### Buttons
 
@@ -146,7 +148,9 @@ When you shoot RAW, many cameras also save a JPG with the same name (for example
 | Select all / Select none | Ticks or unticks all candidates at once |
 | Send selected to Recycle Bin | Moves the ticked files to the Recycle Bin (asks first) |
 
-> ✅ **Safety:** deletion only goes to the Recycle Bin, so a mistake can be undone from there. After deleting, the list is scanned again automatically.
+> ✅ **Safety:** deleted files can be restored from the Recycle Bin. After deleting, the list is scanned again automatically.
+>
+> ⚠️ **Network folders, USB sticks and SD cards have no Recycle Bin.** There the program asks separately whether to delete permanently; if you agree, the files cannot be restored. If the Recycle Bin is turned off, or a file is too large for it, the file is not deleted and is reported as failed.
 
 ---
 
@@ -175,7 +179,7 @@ Put your rejects in subfolders with a fixed name (`D` by default), and clear all
 
 | Method | Button | Description |
 |------|------|------|
-| **Recycle Bin** | `Send selected folders to Recycle Bin` | Moves the chosen folders, with everything inside, to the Recycle Bin (can be restored) |
+| **Recycle Bin** | `Send selected folders to Recycle Bin` | Moves the chosen folders, with everything inside (RAW files too), to the Recycle Bin (can be restored). Where there is no Recycle Bin, asks separately about permanent deletion |
 | **.bat export** | `Export rd commands (.bat)` | Saves `rd /s /q` delete commands as a batch file. Check the file, then run it yourself |
 
 > ⚠️ **Caution:** the `.bat` method **deletes permanently** (it does not use the Recycle Bin). Always check the contents before you run it. If you are not sure, use the Recycle Bin method.
@@ -205,9 +209,11 @@ If you change the format after an analysis, the preview is updated at once; ther
 
 ### How the capture date is read
 
-1. **Photos**: `DateTimeOriginal` in the EXIF data
+1. **Photos**: `DateTimeOriginal` in the EXIF data. If only one file of a RAW+JPG pair can be read, both use that date
 2. **Videos (mp4/mov and so on)**: the creation time stored in the file (it is stored in UTC, so it is **converted to the PC's local time** before the date is taken)
-3. If neither exists: the **file's modified time** is used instead
+3. If neither exists: the save time written in the photo, or the **file's modified time**, is used instead
+
+Online-only (cloud) files are not opened. They are left out together with their partner files, and the status line shows how many. Download them, then analyze again.
 
 > ⚠️ For files where the modified time was used, the date under the thumbnail is shown in **yellow with `(modified)`**, and the status line counts them as `no capture date: N`. For files copied from another drive the modified time may be the day of copying, not the real capture date, so check such files before moving.
 
@@ -224,6 +230,9 @@ If you change the format after an analysis, the preview is updated at once; ther
 
 - The date folders are created **inside** the chosen folder (created if they do not exist).
 - Files that are already in the right place are skipped.
+- **Files of the same name in one folder (RAW, JPG, video) and their edit files (`.xmp` `.aae` `.thm` `.wav` `.dop` `.pp3`) move as one set** and get the same number when numbering is needed.
+- Two photos of the same name whose capture dates are known and different are not a set; each goes to its own date.
+- If any file of a set is in use and cannot be moved, the whole set stays where it was.
 - It is a move, not a copy: the originals end up in the new folders.
 - **Old date folders that became empty are removed** after the move (for example when re-sorting from `25_0630` to `2025-06-30`). Only folders whose name is a date format are touched; ordinary folders you made yourself (`Trip` and so on) are never deleted, even when empty.
 
@@ -233,14 +242,15 @@ If the destination already has a file of the same name, a **dialog compares the 
 
 | Button | What happens |
 |------|------|
-| **Overwrite** | The existing file is **sent to the Recycle Bin**, then the file is moved (a mistake can be undone from the Recycle Bin) |
+| **Overwrite** | The existing file is **sent to the Recycle Bin**, then the file is moved (a mistake can be undone from the Recycle Bin). Not offered where there is no Recycle Bin, or where the photo would end up beside the RAW or edit file of another photo |
 | **Rename and move** (default) | A free number is added, as in `IMG_1234 (2).jpg`, and both are kept |
-| **Skip** | This file is not moved and stays where it is |
-| **Cancel (stop)** | All remaining moves are stopped (files already moved can be put back with [Undo last move]) |
+| **Skip** | This file and its partners are not moved and stay where they are |
+| **Cancel (stop)** | The move does not start (all questions come before the first move, so nothing has been moved) |
 
 - Tick **"Apply to all remaining conflicts"** to handle later conflicts the same way without asking.
 - The final dialog sums up how many files were moved, skipped or failed.
 - When **files that are moved together** have the same name (same-name files from different subfolders), they are numbered without asking, and both are kept.
+- Photos with different capture times are also numbered when sharing a name would make them **look like a RAW+JPG pair**.
 
 ### Undo
 
@@ -249,7 +259,8 @@ If a move was a mistake, the **[Undo last move]** button puts the files back.
 - Every move records (original location → new location).
 - The button returns the **most recent move** to where it was, and removes date folders that became empty.
 - After several moves, press the button repeatedly to undo them **one after another**.
-- If a file of the same name has appeared in the original location, or a moved file was moved again from outside, that file is skipped and reported.
+- If a file of the same name has appeared in the original location, the file and its partners are put back with the same number, such as `(2)`, and you are told. If a moved file was moved again from outside, it is skipped.
+- Files that are in use can be retried, or skipped so that you can go on to the earlier move.
 
 > ⚠️ **Limit:** the move history is kept only while the program is running. After you close the program, earlier moves cannot be undone.
 
@@ -280,6 +291,8 @@ If a move was a mistake, the **[Undo last move]** button puts the files back.
 ### Progress and cancelling
 
 - Scanning, analyzing and thumbnail loading, and also **moving files, sending to the Recycle Bin and undoing**, all run in the background, so the window does not freeze. A **progress bar** is shown at the bottom (it moves back and forth until the total is known).
+- While one tab is moving or deleting files, the other tabs cannot start a task.
+- If you close the window while files are being moved or deleted, the program asks whether to stop.
 - While a task is running, the Scan/Analyze button turns into **[Cancel]**. If you cancel during a move or deletion, you are told how many files were handled up to then; a move can be put back with [Undo last move].
 
 ### Display limits (⚙ Settings)
@@ -304,13 +317,15 @@ To keep the program from slowing down with too many thumbnails, there is a limit
 
 - Choosing a folder in one tab **applies it to the other two at once** (handy for going from culling to sorting by date).
 - The last folder is saved and kept when you start the program again.
-- When you **change to a different folder**, the earlier scan and analysis results of each tab are cleared. Scan or analyze again in the new folder.
+- When you **change to a different folder**, the earlier scan and analysis results of each tab are cleared, and a scan in progress is cancelled. Scan or analyze again in the new folder.
 
 ---
 
 ## 8. Supported file formats
 
-### RAW (treated as originals, never deleted)
+### RAW (never offered for deletion in the Duplicates tab)
+
+Deleting whole folders also deletes the RAW files inside them.
 
 `CR2 CR3 CRW` (Canon) · `NEF NRW` (Nikon) · `ARW SRF SR2` (Sony) · `RAF` (Fujifilm) · `ORF ORI` (Olympus/OM) · `RW2` (Panasonic) · `PEF PTX` (Pentax) · `DNG` (Adobe/iPhone ProRAW/Leica) · `RWL RAW` (Leica) · `3FR FFF` (Hasselblad) · `IIQ` (Phase One) · `X3F` (Sigma) · `GPR` (GoPro) · `SRW` (Samsung) · `KDC DCR` (Kodak) · `MRW` (Minolta) · `MEF` (Mamiya)
 
@@ -329,10 +344,10 @@ To keep the program from slowing down with too many thumbnails, there is a limit
 ## 9. Frequently asked questions
 
 **Q. Can a RAW file be deleted by mistake?**
-No. The Duplicates tab offers **ordinary images (JPG and so on) only**; RAW files are always left out.
+Not in the Duplicates tab: it offers **ordinary images (JPG and so on) only**. The Delete folders tab deletes everything in the folders you choose, RAW files included.
 
 **Q. Can I get deleted files back?**
-With the Recycle Bin method, yes: restore them from the Windows Recycle Bin. The `rd` deletion of the `.bat` export is permanent and hard to undo.
+Files sent to the Recycle Bin, yes: restore them from there. Files on network folders, USB sticks or SD cards that you agreed to delete permanently, no. The `rd` deletion of the `.bat` export is permanent and hard to undo.
 
 **Q. What does the date folder name `25_0630` mean?**
 It is the `YY_MMDD` format and means **30 June 2025**. In the Folder format drop-down you can switch to `YYYY-MM-DD`, `YYYY/MM` (year/month nested) or `YYYY/MM/DD` (year/month/day nested).
